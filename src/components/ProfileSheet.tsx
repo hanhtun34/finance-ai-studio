@@ -1,0 +1,367 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { AnimatedAvatarId, AvatarType } from '../types';
+import { useFinance } from '../context/FinanceContext';
+import { AppLanguage, getText } from '../i18n/translations';
+import { MSym } from './MSym';
+import { AvatarDisplay } from './AvatarDisplay';
+import { IconPickerSheet } from './IconPickerSheet';
+import { PALETTE_COLORS } from '../utils/icons';
+
+interface ProfileSheetProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+const ANIMATED_OPTIONS: Array<{ id: AnimatedAvatarId; my: string; en: string }> = [
+  { id: 'coin', my: 'ဒင်္ဂါး', en: 'Coin' },
+  { id: 'wallet', my: 'ပိုက်ဆံအိတ်', en: 'Wallet' },
+  { id: 'star', my: 'ကြယ်', en: 'Star' },
+  { id: 'wave', my: 'လှိုင်း', en: 'Wave' },
+];
+
+async function cropAndCompressImage(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read image'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Invalid image file'));
+      img.onload = () => {
+        const side = Math.min(img.width, img.height);
+        const sx = Math.floor((img.width - side) / 2);
+        const sy = Math.floor((img.height - side) / 2);
+        const target = 256;
+        const canvas = document.createElement('canvas');
+        canvas.width = target;
+        canvas.height = target;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Canvas unavailable'));
+          return;
+        }
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, target, target);
+        // Compress progressively to try fitting within 40KB sync threshold
+        let quality = 0.72;
+        let dataUrl = canvas.toDataURL('image/jpeg', quality);
+        while (dataUrl.length > 38000 && quality > 0.35) {
+          quality -= 0.1;
+          dataUrl = canvas.toDataURL('image/jpeg', quality);
+        }
+        resolve(dataUrl);
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => {
+  const { data, updateSettings, showSnackbar } = useFinance();
+  const lang: AppLanguage = data.settings.language || 'my';
+
+  const [name, setName] = useState('');
+  const [avatarType, setAvatarType] = useState<AvatarType>('animated');
+  const [avatarIcon, setAvatarIcon] = useState('wallet');
+  const [avatarAnimatedId, setAvatarAnimatedId] = useState<AnimatedAvatarId>('coin');
+  const [avatarPhotoDataUrl, setAvatarPhotoDataUrl] = useState<string>('');
+  const [avatarColor, setAvatarColor] = useState('#22D3EE');
+  const [iconPickerOpen, setIconPickerOpen] = useState(false);
+  const [uploading, setUploading] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (open) {
+      setName(data.settings.profileName || data.settings.syncAccountName || '');
+      setAvatarType(data.settings.avatarType || 'animated');
+      setAvatarIcon(data.settings.avatarIcon || 'wallet');
+      setAvatarAnimatedId(data.settings.avatarAnimatedId || 'coin');
+      setAvatarPhotoDataUrl(data.settings.avatarPhotoDataUrl || '');
+      setAvatarColor(data.settings.avatarColor || '#22D3EE');
+    }
+  }, [open, data.settings]);
+
+  if (!open) return null;
+
+  const handlePhotoPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      showSnackbar(lang === 'en' ? 'Please choose an image file.' : 'ပုံဖိုင်ကိုသာ ရွေးချယ်ပါ။', 'error');
+      return;
+    }
+    setUploading(true);
+    try {
+      const compressed = await cropAndCompressImage(file);
+      setAvatarPhotoDataUrl(compressed);
+      setAvatarType('photo');
+    } catch {
+      showSnackbar(lang === 'en' ? 'Could not process image.' : 'ပုံကို ပြင်ဆင်၍ မရပါ။', 'error');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleSave = () => {
+    updateSettings({
+      profileName: name.trim(),
+      avatarType: avatarType === 'photo' && !avatarPhotoDataUrl ? 'animated' : avatarType,
+      avatarIcon,
+      avatarAnimatedId,
+      avatarPhotoDataUrl: avatarPhotoDataUrl || undefined,
+      avatarColor,
+    });
+    showSnackbar(lang === 'en' ? 'Profile saved' : 'ကိုယ်ရေးအချက်အလက် သိမ်းဆည်းပြီးပါပြီ', 'success');
+    onClose();
+  };
+
+  const photoIsSyncable = avatarPhotoDataUrl.length > 0 && avatarPhotoDataUrl.length <= 40000;
+
+  return (
+    <>
+      <div
+        className="fixed inset-0 z-[90] bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+        onClick={onClose}
+      >
+        <div
+          className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-[#0F1A2E] border border-slate-700/60 shadow-2xl max-h-[90dvh] flex flex-col overflow-hidden animate-sheet-up pb-safe"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="px-5 pt-4 pb-3 border-b border-slate-700/50 flex items-center justify-between">
+            <h3 className="text-base font-bold text-slate-100">{getText(lang, 'profileTitle')}</h3>
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-8 h-8 rounded-xl bg-slate-800/80 text-slate-300 flex items-center justify-center hover:bg-slate-700"
+              aria-label={getText(lang, 'cancel')}
+            >
+              <MSym name="close" size={18} />
+            </button>
+          </div>
+
+          <div className="p-5 space-y-5 overflow-y-auto flex-1">
+            {/* Live preview */}
+            <div className="flex flex-col items-center gap-2.5 py-2">
+              <AvatarDisplay
+                avatarType={avatarType}
+                avatarIcon={avatarIcon}
+                avatarAnimatedId={avatarAnimatedId}
+                avatarPhotoDataUrl={avatarPhotoDataUrl}
+                avatarColor={avatarColor}
+                size={84}
+                roundedClass="rounded-3xl"
+                className="shadow-lg shadow-cyan-950/50"
+              />
+              <div className="text-sm font-bold text-slate-100 truncate max-w-full">
+                {name.trim() || getText(lang, 'appSubtitle')}
+              </div>
+            </div>
+
+            {/* Profile Name */}
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                {getText(lang, 'profileNameLabel')}
+              </label>
+              <input
+                type="text"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                maxLength={40}
+                placeholder={getText(lang, 'profileNamePlaceholder')}
+                className="w-full px-4 py-2.5 rounded-2xl bg-[#16243D] border border-slate-700/60 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+              />
+            </div>
+
+            {/* Avatar Mode Tabs */}
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-2">
+                {lang === 'en' ? 'Avatar Style' : 'အိုင်ကွန် ပုံစံ'}
+              </label>
+              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-[#0A1324] border border-slate-700/50">
+                {(
+                  [
+                    { id: 'animated', label: getText(lang, 'avatarModeAnimated'), icon: 'auto_awesome' },
+                    { id: 'icon', label: getText(lang, 'avatarModeIcon'), icon: 'face' },
+                    { id: 'photo', label: getText(lang, 'avatarModePhoto'), icon: 'photo_camera' },
+                  ] as const
+                ).map((tab) => {
+                  const active = avatarType === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setAvatarType(tab.id)}
+                      className={`py-2 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                        active
+                          ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/40'
+                          : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                      }`}
+                    >
+                      <MSym name={tab.icon} size={15} />
+                      <span className="truncate">{tab.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Mode Content */}
+            {avatarType === 'animated' && (
+              <div className="grid grid-cols-2 gap-2.5">
+                {ANIMATED_OPTIONS.map((opt) => {
+                  const active = avatarAnimatedId === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setAvatarAnimatedId(opt.id)}
+                      className={`p-3 rounded-2xl border flex items-center gap-3 transition-colors ${
+                        active
+                          ? 'bg-cyan-500/15 border-cyan-400 text-cyan-100'
+                          : 'bg-[#16243D]/70 border-slate-700/50 text-slate-300 hover:bg-[#1D2E4D]'
+                      }`}
+                    >
+                      <AvatarDisplay
+                        avatarType="animated"
+                        avatarAnimatedId={opt.id}
+                        avatarColor={avatarColor}
+                        size={44}
+                        roundedClass="rounded-xl"
+                      />
+                      <span className="text-xs font-semibold truncate">{lang === 'en' ? opt.en : opt.my}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {avatarType === 'icon' && (
+              <div className="space-y-3">
+                <button
+                  type="button"
+                  onClick={() => setIconPickerOpen(true)}
+                  className="w-full py-3 px-4 rounded-2xl bg-[#16243D] border border-slate-700/60 hover:border-cyan-400/50 flex items-center justify-between"
+                >
+                  <div className="flex items-center gap-3">
+                    <AvatarDisplay
+                      avatarType="icon"
+                      avatarIcon={avatarIcon}
+                      avatarColor={avatarColor}
+                      size={36}
+                      roundedClass="rounded-xl"
+                    />
+                    <span className="text-sm font-semibold text-slate-100 capitalize">
+                      {avatarIcon.replace(/_/g, ' ')}
+                    </span>
+                  </div>
+                  <span className="text-xs font-semibold text-cyan-300 flex items-center gap-1">
+                    {lang === 'en' ? 'Change' : 'ပြောင်းမည်'}
+                    <MSym name="chevron_right" size={16} />
+                  </span>
+                </button>
+              </div>
+            )}
+
+            {avatarType === 'photo' && (
+              <div className="space-y-3">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={handlePhotoPick}
+                />
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={uploading}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="flex-1 py-3 px-4 rounded-2xl bg-cyan-500/15 border border-cyan-400/40 text-cyan-200 text-sm font-semibold flex items-center justify-center gap-2 hover:bg-cyan-500/25 disabled:opacity-50"
+                  >
+                    <MSym name="photo_camera" size={18} />
+                    {uploading ? (lang === 'en' ? 'Processing...' : 'လုပ်ဆောင်နေသည်...') : getText(lang, 'avatarUploadPhoto')}
+                  </button>
+                  {avatarPhotoDataUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAvatarPhotoDataUrl('');
+                        setAvatarType('animated');
+                      }}
+                      className="px-4 py-3 rounded-2xl bg-rose-500/15 border border-rose-500/35 text-rose-300 text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-rose-500/25"
+                    >
+                      <MSym name="delete" size={18} />
+                      {getText(lang, 'avatarRemovePhoto')}
+                    </button>
+                  )}
+                </div>
+                {avatarPhotoDataUrl && (
+                  <p className="text-xs text-slate-400 leading-relaxed flex items-start gap-1.5">
+                    <MSym name="info" size={14} className="text-cyan-400 mt-0.5 shrink-0" />
+                    <span>
+                      {photoIsSyncable ? getText(lang, 'avatarPhotoSyncNote') : getText(lang, 'avatarPhotoLocalOnly')}
+                    </span>
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Accent Color Swatches (for animated & icon) */}
+            {avatarType !== 'photo' && (
+              <div>
+                <div className="text-xs font-semibold text-slate-300 mb-2">
+                  {lang === 'en' ? 'Accent Color' : 'အရောင်'}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {PALETTE_COLORS.map((hex) => {
+                    const active = avatarColor.toLowerCase() === hex.toLowerCase();
+                    return (
+                      <button
+                        key={hex}
+                        type="button"
+                        onClick={() => setAvatarColor(hex)}
+                        className={`w-8 h-8 rounded-xl border-2 transition-transform ${
+                          active ? 'border-white scale-110' : 'border-transparent'
+                        }`}
+                        style={{ backgroundColor: hex }}
+                        aria-label={hex}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="px-5 py-4 border-t border-slate-700/50 flex gap-2.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex-1 py-3 rounded-2xl bg-slate-800/80 text-slate-300 text-sm font-semibold hover:bg-slate-700"
+            >
+              {getText(lang, 'cancel')}
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              className="flex-[1.5] py-3 rounded-2xl bg-cyan-400 text-[#08101E] text-sm font-bold hover:bg-cyan-300"
+            >
+              {getText(lang, 'save')}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <IconPickerSheet
+        open={iconPickerOpen}
+        value={avatarIcon}
+        color={avatarColor}
+        title={getText(lang, 'iconPickerTitle')}
+        lang={lang}
+        onSelect={(sym) => setAvatarIcon(sym)}
+        onClose={() => setIconPickerOpen(false)}
+      />
+    </>
+  );
+};

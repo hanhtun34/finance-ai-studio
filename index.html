@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="my" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>ငွေစာရင်း Finance</title>
+    <meta name="description" content="ကိုယ်ပိုင်ငွေကြေးစီမံခန့်ခွဲမှု၊ ဘတ်ဂျက်၊ အကြွေး၊ စုငွေ၊ ပြေစာစကန်နှင့် Nova AI ပါဝင်သော မြန်မာဘာသာ ငွေစာရင်း အက်ပ်" />
+    <meta property="og:title" content="ငွေစာရင်း Finance" />
+    <meta property="og:description" content="ကိုယ်ပိုင်ငွေကြေးစီမံခန့်ခွဲမှု၊ ဘတ်ဂျက်၊ အကြွေး၊ စုငွေ၊ ပြေစာစကန်နှင့် Nova AI ပါဝင်သော မြန်မာဘာသာ ငွေစာရင်း အက်ပ်" />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0A1120" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="ငွေစာရင်း" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&family=Noto+Sans+Myanmar:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        var DARK = {
+          'cyan-navy': '#08101E',
+          'emerald-dark': '#071310',
+          'violet-dark': '#0D0A1A',
+          'rose-dark': '#160A11',
+          'amber-dark': '#141008',
+          'ocean-dark': '#061124'
+        };
+        var LIGHT = {
+          'teal-light': '#F0F7F6',
+          'cyan-light': '#EFF6FA',
+          'violet-light': '#F5F2FB',
+          'rose-light': '#FBF2F6',
+          'slate-mono': '#F2F4F7'
+        };
+        var id = 'cyan-navy';
+        try {
+          var direct = localStorage.getItem('ngwe_sayin_theme_v1');
+          if (direct) {
+            id = direct;
+          } else {
+            var raw = localStorage.getItem('ngwe_sayin_finance_data_v1');
+            if (raw) {
+              var parsed = JSON.parse(raw);
+              if (parsed && parsed.settings && typeof parsed.settings.themeId === 'string') {
+                id = parsed.settings.themeId;
+              }
+            }
+          }
+        } catch (e) {}
+        if (id === 'system') {
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          id = prefersDark ? 'cyan-navy' : 'cyan-light';
+        }
+        var isLight = Object.prototype.hasOwnProperty.call(LIGHT, id);
+        if (!isLight && !Object.prototype.hasOwnProperty.call(DARK, id)) {
+          id = 'cyan-navy';
+        }
+        var mode = isLight ? 'light' : 'dark';
+        var bg = isLight ? LIGHT[id] : DARK[id];
+        var root = document.documentElement;
+        root.setAttribute('data-theme', id);
+        root.setAttribute('data-theme-mode', mode);
+        root.classList.toggle('dark', !isLight);
+        root.classList.toggle('light', isLight);
+        root.style.colorScheme = mode;
+        root.style.backgroundColor = bg;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', bg);
+      })();
+    </script>
+  </head>
+  <body class="bg-[#08101E] text-[#E6EDF7] antialiased selection:bg-cyan-400/30 selection:text-cyan-100">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,849 @@
+import React, { useState } from 'react';
+import { SubSection } from '../types';
+import { useFinance } from '../context/FinanceContext';
+import { formatBurmeseDateTime } from '../utils/format';
+import { usePWAInstall } from '../hooks/usePWAInstall';
+import { BottomSheet, ConfirmDialog } from './UI';
+import { AvatarDisplay } from './AvatarDisplay';
+import { ThemePickerSheet } from './ThemePickerSheet';
+import { getThemeName, normalizeThemeId } from '../utils/themes';
+import { MSym } from './MSym';
+import { getText } from '../i18n/translations';
+
+const MenuRow: React.FC<{
+  icon: string;
+  title: string;
+  subtitle?: string;
+  onClick: () => void;
+  rightText?: string;
+}> = ({ icon, title, subtitle, onClick, rightText }) => (
+  <button
+    type="button"
+    onClick={onClick}
+    className="w-full min-h-[58px] px-4 py-3 flex items-center justify-between gap-3 hover:bg-[#16243D]/70 transition-colors text-left"
+  >
+    <div className="flex items-center gap-3 min-w-0">
+      <div className="h-9 w-9 rounded-xl bg-cyan-400/10 text-cyan-300 flex items-center justify-center shrink-0">
+        <MSym name={icon} size={20} />
+      </div>
+      <div className="min-w-0">
+        <div className="text-sm font-medium text-[#E8EFF8] truncate">{title}</div>
+        {subtitle && <div className="text-xs text-[#9BB0C9] truncate">{subtitle}</div>}
+      </div>
+    </div>
+    <div className="flex items-center gap-1.5 shrink-0 max-w-[46%]">
+      {rightText && <span className="text-xs text-[#9BB0C9] tabular-nums truncate">{rightText}</span>}
+      <MSym name="chevron_right" size={18} className="text-slate-500 shrink-0" />
+    </div>
+  </button>
+);
+
+export const SettingsView: React.FC<{
+  onOpenSection: (section: Exclude<SubSection, null>) => void;
+  onOpenReceiptScan: () => void;
+  onOpenProfile: () => void;
+}> = ({ onOpenSection, onOpenReceiptScan, onOpenProfile }) => {
+  const {
+    data,
+    lang,
+    isOnline,
+    updateSettings,
+    setPin,
+    disablePin,
+    lockAppNow,
+    authSession,
+    syncStatus,
+    syncError,
+    syncDiagnostics,
+    syncConflicts,
+    pendingSyncConflict,
+    openSyncConflictSheet,
+    resolveSyncConflict,
+    registerSyncAccount,
+    loginSyncAccount,
+    logoutSyncAccount,
+    syncNow,
+    pullCloudBackup,
+    demoItemCount,
+    loadDemoData,
+    deleteDemoData,
+  } = useFinance();
+
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+
+  // Hidden-until-tapped choosers
+  const [langSheetOpen, setLangSheetOpen] = useState(false);
+  const [themeSheetOpen, setThemeSheetOpen] = useState(false);
+  const [salarySheet, setSalarySheet] = useState(false);
+  const [iosGuideOpen, setIosGuideOpen] = useState(false);
+  const [confirmDemoDeleteOpen, setConfirmDemoDeleteOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // PIN sheet state
+  const [pinSheet, setPinSheet] = useState<null | 'setup' | 'change' | 'disable'>(null);
+  const [currentPin, setCurrentPin] = useState('');
+  const [newPin, setNewPin] = useState('');
+  const [pinErr, setPinErr] = useState<string | null>(null);
+
+  // Supabase account sync sheet state
+  const [authSheet, setAuthSheet] = useState<null | 'login' | 'register'>(null);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [authErr, setAuthErr] = useState<string | null>(null);
+  const [authMsg, setAuthMsg] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+
+  const handlePinSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinErr(null);
+    if (pinSheet === 'disable') {
+      const res = await disablePin(currentPin);
+      if (!res.ok) setPinErr(res.error || 'Error');
+      else { setPinSheet(null); setCurrentPin(''); }
+      return;
+    }
+    const res = await setPin(newPin, pinSheet === 'change' ? currentPin : undefined);
+    if (!res.ok) setPinErr(res.error || 'Error');
+    else { setPinSheet(null); setCurrentPin(''); setNewPin(''); }
+  };
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthErr(null);
+    setAuthMsg(null);
+    setAuthLoading(true);
+    const res =
+      authSheet === 'register'
+        ? await registerSyncAccount(email, password, displayName)
+        : await loginSyncAccount(email, password);
+    setAuthLoading(false);
+    if (!res.ok) setAuthErr(res.error || 'Auth failed');
+    else if ('message' in res && typeof res.message === 'string' && res.message) {
+      setAuthMsg(res.message);
+      setPassword('');
+    } else {
+      setAuthSheet(null);
+      setPassword('');
+    }
+  };
+
+  const syncStatusLabel =
+    syncStatus === 'syncing'
+      ? lang === 'en' ? 'Syncing...' : 'Sync လုပ်နေသည်...'
+      : syncStatus === 'conflict'
+      ? lang === 'en' ? 'conflict - choose' : 'ပဋိပက္ခ - ရွေးချယ်ပါ'
+      : syncStatus === 'synced'
+      ? lang === 'en' ? 'Synced' : 'ချိတ်ဆက်ပြီး'
+      : syncStatus === 'offline' || !isOnline
+      ? getText(lang, 'offline')
+      : syncStatus === 'error'
+      ? lang === 'en' ? 'Sync error' : 'Sync မအောင်မြင်ပါ'
+      : lang === 'en' ? 'Ready' : 'အသင့်ရှိသည်';
+
+  const syncErrorReasonLabel = (() => {
+    switch (syncDiagnostics.lastErrorReason) {
+      case 'network':
+        return getText(lang, 'syncErrNetwork');
+      case 'auth':
+        return getText(lang, 'syncErrAuth');
+      case 'not_found':
+        return getText(lang, 'syncErrNotFound');
+      case 'format':
+        return getText(lang, 'syncErrFormat');
+      case 'conflict':
+        return getText(lang, 'syncErrConflict');
+      case 'oversight':
+        return getText(lang, 'syncErrOversight');
+      case 'unknown':
+        return getText(lang, 'syncErrUnknown');
+      default:
+        return null;
+    }
+  })();
+
+  const oversightBadge =
+    data.settings.oversightMode === 'enforce'
+      ? 'Enforce'
+      : data.settings.oversightMode === 'monitor'
+      ? 'Monitor'
+      : 'Off';
+
+  const q = searchQuery.trim().toLowerCase();
+  const matches = (...terms: Array<string | undefined>) =>
+    !q || terms.some((t) => (t || '').toLowerCase().includes(q));
+
+  const profileName = data.settings.profileName?.trim() || data.settings.syncAccountName?.trim() || getText(lang, 'appSubtitle');
+  const pinStatusText = data.settings.pinEnabled ? (lang === 'en' ? 'On' : 'ဖွင့်ထား') : (lang === 'en' ? 'Off' : 'ပိတ်ထား');
+
+  const currentThemeId = normalizeThemeId(data.settings.themeId);
+  const currentThemeName = getThemeName(currentThemeId, lang);
+
+  const showProfile = matches(getText(lang, 'profileTitle'), profileName, 'profile avatar name ကိုယ်ရေး အမည်');
+  const showOversight = matches(getText(lang, 'securityOversight'), 'security oversight nova ai', oversightBadge);
+  const showLang = matches(getText(lang, 'language'), 'language myanmar english ဘာသာစကား');
+  const showTheme = matches(getText(lang, 'theme'), currentThemeName, 'theme color dark light mode palette အရောင် အပြင်အဆင်');
+  const showPwa = matches(getText(lang, 'pwaInstall'), 'pwa install app offline');
+  const showAppGroup = showOversight || showLang || showTheme || showPwa;
+
+  const financeRows = [
+    { key: 'wallets', icon: 'account_balance_wallet', title: getText(lang, 'wallets'), rightText: `${data.wallets.length}`, kw: 'wallet kpay wave bank cash ပိုက်ဆံအိတ်', onClick: () => onOpenSection('wallets') },
+    { key: 'categories', icon: 'category', title: getText(lang, 'categories'), rightText: `${data.categories.length}`, kw: 'category အမျိုးအစား', onClick: () => onOpenSection('categories') },
+    { key: 'budgets', icon: 'pie_chart', title: getText(lang, 'budgets'), rightText: `${data.budgets.length}`, kw: 'budget carry over ဘတ်ဂျက်', onClick: () => onOpenSection('budgets') },
+    { key: 'recurring', icon: 'repeat', title: getText(lang, 'recurring'), rightText: `${data.recurringRules.length}`, kw: 'recurring schedule yearly ပုံမှန်', onClick: () => onOpenSection('recurring') },
+    { key: 'debts', icon: 'payments', title: getText(lang, 'debts'), rightText: `${data.debts.length}`, kw: 'debt payable receivable အကြွေး', onClick: () => onOpenSection('debts') },
+    { key: 'savings', icon: 'savings', title: getText(lang, 'savingsGoals'), rightText: `${data.savingsGoals.length}`, kw: 'savings goal စုငွေ', onClick: () => onOpenSection('savings') },
+    { key: 'tags', icon: 'label', title: getText(lang, 'tags'), rightText: `${data.tags.length}`, kw: 'tag label', onClick: () => onOpenSection('tags') },
+    { key: 'forecast', icon: 'trending_up', title: getText(lang, 'forecast'), rightText: lang === 'en' ? '6 mo' : '၆ လ', kw: 'forecast net worth ခန့်မှန်း', onClick: () => onOpenSection('forecast') },
+    { key: 'receipt', icon: 'document_scanner', title: getText(lang, 'receiptScan'), rightText: '', kw: 'receipt scan ocr ပြေစာ', onClick: onOpenReceiptScan },
+  ].filter((r) => matches(r.title, r.kw));
+
+  const showSyncGroup = matches(getText(lang, 'groupSync'), 'sync supabase cloud backup login account finance_web_v1', authSession?.user.email || '');
+  const showSecurityGroup = matches(getText(lang, 'groupSecurity'), getText(lang, 'pinEnable'), getText(lang, 'pinChange'), 'pin lock security သော့');
+  const showPeriodGroup = matches(getText(lang, 'groupPeriod'), getText(lang, 'salaryPeriodToggle'), getText(lang, 'salaryDayPick'), 'salary period month လစာ');
+  const showDataGroup = matches(getText(lang, 'groupData'), getText(lang, 'importExport'), getText(lang, 'history'), getText(lang, 'deleteDemoData'), getText(lang, 'loadDemoData'), 'csv json export import demo undo');
+  const hasAnyMatch = showProfile || showAppGroup || financeRows.length > 0 || showSyncGroup || showSecurityGroup || showPeriodGroup || showDataGroup;
+
+  return (
+    <div className="space-y-5">
+      <h1 className="text-lg font-bold text-[#E8EFF8]">{getText(lang, 'settingsTitle')}</h1>
+
+      {/* Settings Search Bar at top */}
+      <div className="flex items-center gap-2.5 min-h-[46px] px-4 rounded-2xl bg-[#0F1A2E] border border-slate-400/18 focus-within:border-cyan-400/60 transition-colors">
+        <MSym name="search" size={19} className="text-cyan-300 shrink-0" />
+        <input
+          type="search"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder={getText(lang, 'settingsSearchPlaceholder')}
+          className="w-full min-w-0 bg-transparent text-sm text-[#E8EFF8] placeholder:text-[#6C82A0] focus:outline-none"
+        />
+        {searchQuery && (
+          <button type="button" onClick={() => setSearchQuery('')} aria-label={getText(lang, 'close')} className="p-1 text-slate-400 hover:text-slate-100 shrink-0">
+            <MSym name="close" size={17} />
+          </button>
+        )}
+      </div>
+
+      {/* Profile Card at top */}
+      {showProfile && (
+        <button
+          type="button"
+          onClick={onOpenProfile}
+          className="w-full rounded-[24px] bg-gradient-to-r from-[#122544] to-[#0F1C33] border border-cyan-400/20 hover:border-cyan-400/45 p-4 flex items-center justify-between gap-3 text-left transition-colors"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <AvatarDisplay
+              avatarType={data.settings.avatarType}
+              avatarIcon={data.settings.avatarIcon}
+              avatarAnimatedId={data.settings.avatarAnimatedId}
+              avatarPhotoDataUrl={data.settings.avatarPhotoDataUrl}
+              avatarColor={data.settings.avatarColor}
+              size={52}
+              roundedClass="rounded-2xl"
+            />
+            <div className="min-w-0">
+              <div className="text-base font-bold text-[#F1F5F9] truncate">{profileName}</div>
+              <div className="text-xs text-cyan-300/90 mt-0.5 truncate">
+                {getText(lang, 'profileTitle')} · {lang === 'en' ? 'Tap to edit' : 'ပြင်ဆင်ရန် နှိပ်ပါ'}
+              </div>
+            </div>
+          </div>
+          <MSym name="chevron_right" size={20} className="text-cyan-300/80 shrink-0" />
+        </button>
+      )}
+
+      {!hasAnyMatch && (
+        <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-8 text-center text-sm text-[#9BB0C9]">
+          {getText(lang, 'settingsNoMatch')}
+        </div>
+      )}
+
+      {/* 1. APP Section (Security Oversight + Language + PWA Install) */}
+      {showAppGroup && (
+      <section>
+        <h2 className="text-xs font-semibold text-[#9BB0C9] px-2 mb-2">{getText(lang, 'groupApp')}</h2>
+        <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 divide-y divide-slate-400/10 overflow-hidden">
+          {showOversight && (
+            <MenuRow
+              icon="shield_lock"
+              title={getText(lang, 'securityOversight')}
+              subtitle={getText(lang, 'securityOversightSub')}
+              rightText={oversightBadge}
+              onClick={() => onOpenSection('oversight')}
+            />
+          )}
+          {showLang && (
+            <MenuRow
+              icon="language"
+              title={getText(lang, 'language')}
+              subtitle={lang === 'en' ? 'Switch interface language' : 'မြန်မာ / English ရွေးချယ်ရန်'}
+              rightText={lang === 'en' ? 'English' : 'မြန်မာ'}
+              onClick={() => setLangSheetOpen(true)}
+            />
+          )}
+          {showTheme && (
+            <MenuRow
+              icon="palette"
+              title={getText(lang, 'theme')}
+              subtitle={getText(lang, 'themeSub')}
+              rightText={currentThemeName}
+              onClick={() => setThemeSheetOpen(true)}
+            />
+          )}
+          {showPwa && !isInstalled && isInstallable && (
+            <MenuRow
+              icon="install_mobile"
+              title={getText(lang, 'pwaInstall')}
+              subtitle={getText(lang, 'pwaInstallSub')}
+              onClick={() => install()}
+            />
+          )}
+          {showPwa && !isInstalled && !isInstallable && isIOS && (
+            <MenuRow
+              icon="smartphone"
+              title={getText(lang, 'pwaInstall')}
+              subtitle="Safari Share → Add to Home Screen"
+              onClick={() => setIosGuideOpen(true)}
+            />
+          )}
+          {showPwa && !isInstalled && !isInstallable && !isIOS && (
+            <MenuRow
+              icon="install_mobile"
+              title={getText(lang, 'pwaInstall')}
+              subtitle={
+                lang === 'en'
+                  ? 'Browser menu → Install app / Add to Home Screen'
+                  : 'Browser Menu → Install app / Add to Home Screen'
+              }
+              onClick={() => setIosGuideOpen(true)}
+            />
+          )}
+          {showPwa && isInstalled && (
+            <div className="px-4 py-3.5 flex items-center gap-3">
+              <div className="h-9 w-9 rounded-xl bg-emerald-400/10 text-emerald-300 flex items-center justify-center shrink-0">
+                <MSym name="check_circle" size={20} filled />
+              </div>
+              <div className="text-sm font-medium text-[#E8EFF8]">{getText(lang, 'pwaInstalled')}</div>
+            </div>
+          )}
+        </div>
+      </section>
+      )}
+
+      {/* 2. Finance Management Shortcuts */}
+      {financeRows.length > 0 && (
+      <section>
+        <h2 className="text-xs font-semibold text-[#9BB0C9] px-2 mb-2">{getText(lang, 'groupFinance')}</h2>
+        <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 divide-y divide-slate-400/10 overflow-hidden">
+          {financeRows.map((row) => (
+            <MenuRow key={row.key} icon={row.icon} title={row.title} rightText={row.rightText || undefined} onClick={row.onClick} />
+          ))}
+        </div>
+      </section>
+      )}
+
+      {/* 3. Account & Sync — Supabase (finance_web_v1) */}
+      {showSyncGroup && (
+      <section>
+        <h2 className="text-xs font-semibold text-[#9BB0C9] px-2 mb-2">{getText(lang, 'groupSync')}</h2>
+        <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-4 space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className={`h-10 w-10 rounded-xl flex items-center justify-center shrink-0 ${isOnline ? 'bg-cyan-400/15 text-cyan-300' : 'bg-amber-500/15 text-amber-300'}`}>
+                <MSym name={isOnline ? 'cloud_sync' : 'cloud_off'} size={22} />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-[#E8EFF8] truncate">
+                  {authSession
+                    ? authSession.user.email || data.settings.syncAccountEmail || 'Supabase User'
+                    : lang === 'en'
+                    ? 'Local only (Optional sign in)'
+                    : 'Local သိမ်းဆည်းမှု (အကောင့်မဝင်ရသေး)'}
+                </div>
+                <div className="text-xs text-[#9BB0C9] break-words">
+                  {syncStatusLabel} · {getText(lang, 'syncPending')} {data.syncQueue.length}
+                </div>
+                <div className="text-[11px] font-mono text-cyan-300/90 mt-0.5 break-words">
+                  ai_studio_sync · finance_web_v1 · {lang === 'en' ? 'Single copy (1)' : 'တစောင်တည်း (1 copy)'}
+                </div>
+                {data.settings.lastSyncedAt && (
+                  <div className="text-[11px] text-[#6C82A0] mt-0.5 tabular-nums">
+                    {getText(lang, 'syncLast')}:{' '}
+                    {lang === 'en' ? new Date(data.settings.lastSyncedAt).toLocaleString() : formatBurmeseDateTime(data.settings.lastSyncedAt)}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Single-copy record counts */}
+          <div className="rounded-xl bg-[#0B1426] border border-slate-400/10 px-3 py-2 text-[11px] text-[#9BB0C9] flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
+            <span>{lang === 'en' ? 'Wallets' : 'အိတ်'}: <strong className="text-[#E8EFF8]">{data.wallets.length}</strong></span>
+            <span>{lang === 'en' ? 'Txs' : 'စာရင်း'}: <strong className="text-[#E8EFF8]">{data.transactions.length}</strong></span>
+            <span>{lang === 'en' ? 'Debts' : 'အကြွေး'}: <strong className="text-[#E8EFF8]">{data.debts.length}</strong></span>
+            <span>{lang === 'en' ? 'Recurring' : 'ပုံမှန်'}: <strong className="text-[#E8EFF8]">{data.recurringRules.length}</strong></span>
+            <span>{lang === 'en' ? 'Budgets' : 'ဘတ်ဂျက်'}: <strong className="text-[#E8EFF8]">{data.budgets.length}</strong></span>
+            <span>{lang === 'en' ? 'Goals' : 'စုငွေ'}: <strong className="text-[#E8EFF8]">{data.savingsGoals.length}</strong></span>
+          </div>
+
+          {/* Clear Sync Status Grid */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+            <div className="rounded-xl bg-[#0B1426] border border-slate-400/10 px-2.5 py-2 min-w-0">
+              <div className="text-[#6C82A0] truncate">{getText(lang, 'syncPulled')}</div>
+              <div className="text-sm font-bold text-[#E8EFF8] tabular-nums mt-0.5">
+                {syncDiagnostics.lastPulledCount}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0B1426] border border-slate-400/10 px-2.5 py-2 min-w-0">
+              <div className="text-[#6C82A0] truncate">{getText(lang, 'syncPushed')}</div>
+              <div className="text-sm font-bold text-[#E8EFF8] tabular-nums mt-0.5">
+                {syncDiagnostics.lastPushedCount}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0B1426] border border-slate-400/10 px-2.5 py-2 min-w-0 col-span-2 sm:col-span-1">
+              <div className="text-[#6C82A0] truncate">{getText(lang, 'syncPending')}</div>
+              <div className="text-sm font-bold text-cyan-300 tabular-nums mt-0.5">
+                {data.syncQueue.length}
+                {syncDiagnostics.lastDemoStrippedCount > 0 && (
+                  <span className="text-[10px] font-medium text-amber-300 ml-1.5">
+                    ({getText(lang, 'syncDemoStripped')}: {syncDiagnostics.lastDemoStrippedCount})
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Sync Envelope / Parse Log */}
+          {(syncDiagnostics.lastEnvelopeVariant || syncDiagnostics.parseWarnings.length > 0) && (
+            <div className="rounded-xl bg-[#0B1426] border border-slate-400/10 px-3 py-2 text-[11px] space-y-1">
+              {syncDiagnostics.lastEnvelopeVariant && (
+                <div className="text-[#9BB0C9] flex items-center justify-between gap-2">
+                  <span>{getText(lang, 'syncFormat')}</span>
+                  <span className="font-mono text-cyan-300/90 truncate">{syncDiagnostics.lastEnvelopeVariant}</span>
+                </div>
+              )}
+              {syncDiagnostics.parseWarnings.length > 0 && (
+                <div className="pt-1 border-t border-slate-400/10 space-y-0.5">
+                  <div className="text-amber-300 font-semibold flex items-center gap-1">
+                    <MSym name="warning" size={13} />
+                    {getText(lang, 'syncParseLog')} ({syncDiagnostics.parseWarnings.length})
+                  </div>
+                  <div className="max-h-24 overflow-y-auto text-[10px] text-amber-200/85 space-y-0.5 break-words">
+                    {syncDiagnostics.parseWarnings.map((w, idx) => (
+                      <div key={idx}>• {w}</div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Pending Conflict Choice Banner (reopen after cancel/dismiss) */}
+          {pendingSyncConflict && (
+            <div
+              className="rounded-2xl bg-amber-500/12 border border-amber-400/40 p-3 space-y-2.5"
+              role="alert"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <MSym name="warning" size={18} className="text-amber-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-amber-200">
+                    {lang === 'en' ? 'Sync paused — conflict - choose' : 'Sync ရပ်ဆိုင်းထားသည် — ရွေးချယ်ရန် လိုအပ်'}
+                  </div>
+                  <p className="text-[11px] text-amber-100/85 leading-relaxed mt-0.5 break-words">
+                    {lang === 'en'
+                      ? `Local (${pendingSyncConflict.local.txCount} txs) and cloud (${pendingSyncConflict.cloud.txCount} txs) differ. Choose Merge, Use cloud, or Keep this device.`
+                      : `ဒီဖုန်း (${pendingSyncConflict.local.txCount} စာရင်း) နှင့် Cloud (${pendingSyncConflict.cloud.txCount} စာရင်း) ကွဲလွဲနေပါသည်။`}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={openSyncConflictSheet}
+                className="w-full min-h-[40px] px-3.5 rounded-xl bg-amber-400 text-[#061220] text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-300 transition-colors"
+              >
+                <MSym name="swap_horiz" size={16} />
+                {lang === 'en' ? 'Choose sync option' : 'ရွေးချယ်မှု ဖွင့်မည်'}
+              </button>
+            </div>
+          )}
+
+          {/* Clear Bilingual Error Alert with Reason & Retry */}
+          {syncError && !pendingSyncConflict && (
+            <div
+              className="rounded-2xl bg-rose-500/12 border border-rose-400/35 p-3 space-y-2"
+              role="alert"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <MSym name="error" size={17} className="text-rose-400 shrink-0 mt-0.5" filled />
+                <div className="min-w-0">
+                  {syncErrorReasonLabel && (
+                    <div className="text-xs font-bold text-rose-200">{syncErrorReasonLabel}</div>
+                  )}
+                  <p className="text-xs text-rose-100/90 leading-relaxed break-words mt-0.5">
+                    {syncError}
+                  </p>
+                </div>
+              </div>
+              {authSession && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    syncDiagnostics.lastAction === 'pull' ? pullCloudBackup() : syncNow()
+                  }
+                  disabled={syncStatus === 'syncing'}
+                  className="min-h-[36px] px-3 rounded-xl bg-rose-500/25 border border-rose-400/40 text-rose-100 text-xs font-semibold flex items-center gap-1.5 hover:bg-rose-500/35 disabled:opacity-50"
+                >
+                  <MSym name="sync" size={14} className={syncStatus === 'syncing' ? 'animate-spin' : ''} />
+                  {getText(lang, 'syncRetry')}
+                </button>
+              )}
+            </div>
+          )}
+
+          {authSession ? (
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => syncNow()}
+                disabled={!isOnline || syncStatus === 'syncing'}
+                className="min-h-[42px] px-3.5 rounded-xl bg-cyan-400 text-[#061220] text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <MSym name="sync" size={16} className={syncStatus === 'syncing' ? 'animate-spin' : ''} />
+                {getText(lang, 'syncNow')}
+              </button>
+              <button
+                type="button"
+                onClick={() => pullCloudBackup()}
+                disabled={!isOnline || syncStatus === 'syncing'}
+                className="min-h-[42px] px-3.5 rounded-xl bg-[#16243D] border border-slate-400/15 text-[#CBD5E1] text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <MSym name="download" size={16} />
+                {getText(lang, 'syncPull')}
+              </button>
+              <button
+                type="button"
+                onClick={() => logoutSyncAccount()}
+                className="min-h-[42px] px-3 rounded-xl bg-rose-500/15 text-rose-300 text-xs font-medium flex items-center gap-1"
+              >
+                <MSym name="logout" size={16} /> {getText(lang, 'syncLogout')}
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => { setAuthErr(null); setAuthMsg(null); setAuthSheet('login'); }}
+                className="min-h-[42px] rounded-xl bg-cyan-400/15 border border-cyan-400/30 text-cyan-200 text-xs font-semibold"
+              >
+                {getText(lang, 'syncLogin')}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setAuthErr(null); setAuthMsg(null); setAuthSheet('register'); }}
+                className="min-h-[42px] rounded-xl bg-[#16243D] border border-slate-400/15 text-[#CBD5E1] text-xs font-medium"
+              >
+                {getText(lang, 'syncSignup')}
+              </button>
+            </div>
+          )}
+
+          {/* Conflict Resolution Panel (never overwrites newer cloud data silently) */}
+          {syncConflicts.length > 0 && (
+            <div className="rounded-2xl bg-amber-500/10 border border-amber-400/35 p-3 space-y-2">
+              <div className="text-xs font-semibold text-amber-200 flex items-center gap-1.5">
+                <MSym name="warning" size={16} />
+                {lang === 'en' ? `${syncConflicts.length} sync conflict(s) detected` : `Sync ပဋိပက္ခ ${syncConflicts.length} ခု တွေ့ရှိပါသည်`}
+              </div>
+              <div className="space-y-2 max-h-40 overflow-y-auto">
+                {syncConflicts.map((c) => (
+                  <div key={`${c.collection}_${c.id}`} className="rounded-xl bg-[#0B1426] p-2.5 flex items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0 truncate text-[#E8EFF8]">
+                      {c.collection}: {c.id}
+                    </div>
+                    <div className="flex gap-1.5 shrink-0">
+                      <button type="button" onClick={() => resolveSyncConflict(c, 'local')} className="px-2.5 py-1 rounded-lg bg-slate-400/15 text-[#E8EFF8]">
+                        Local
+                      </button>
+                      <button type="button" onClick={() => resolveSyncConflict(c, 'remote')} className="px-2.5 py-1 rounded-lg bg-cyan-400 text-[#061220] font-semibold">
+                        Cloud
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+      )}
+
+      {/* 4. Security (PIN Lock) */}
+      {showSecurityGroup && (
+      <section>
+        <h2 className="text-xs font-semibold text-[#9BB0C9] px-2 mb-2">{getText(lang, 'groupSecurity')}</h2>
+        <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 divide-y divide-slate-400/10 overflow-hidden">
+          {!data.settings.pinEnabled ? (
+            <MenuRow
+              icon="lock"
+              title={getText(lang, 'pinEnable')}
+              subtitle={lang === 'en' ? 'Protect the app with a 4–6 digit PIN' : 'ဂဏန်း ၄–၆ လုံးဖြင့် အက်ပ်ကို ကာကွယ်ရန်'}
+              rightText={pinStatusText}
+              onClick={() => { setPinErr(null); setCurrentPin(''); setNewPin(''); setPinSheet('setup'); }}
+            />
+          ) : (
+            <>
+              <MenuRow
+                icon="shield"
+                title={getText(lang, 'pinChange')}
+                rightText={pinStatusText}
+                onClick={() => { setPinErr(null); setCurrentPin(''); setNewPin(''); setPinSheet('change'); }}
+              />
+              <MenuRow
+                icon="lock_open"
+                title={getText(lang, 'pinDisable')}
+                onClick={() => { setPinErr(null); setCurrentPin(''); setPinSheet('disable'); }}
+              />
+              <MenuRow icon="lock" title={getText(lang, 'pinLockNow')} onClick={lockAppNow} />
+            </>
+          )}
+        </div>
+      </section>
+      )}
+
+      {/* 5. Period (Salary-day period) */}
+      {showPeriodGroup && (
+      <section>
+        <h2 className="text-xs font-semibold text-[#9BB0C9] px-2 mb-2">{getText(lang, 'groupPeriod')}</h2>
+        <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 divide-y divide-slate-400/10 overflow-hidden">
+          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="h-9 w-9 rounded-xl bg-cyan-400/10 text-cyan-300 flex items-center justify-center shrink-0">
+                <MSym name="date_range" size={20} />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-[#E8EFF8]">{getText(lang, 'salaryPeriodToggle')}</div>
+                <div className="text-xs text-[#9BB0C9]">
+                  {data.settings.useSalaryPeriod
+                    ? lang === 'en' ? `Starts on day ${data.settings.salaryDay}` : `လစဉ် ${data.settings.salaryDay} ရက်နေ့မှ စတင်တွက်ချက်နေသည်`
+                    : lang === 'en' ? 'Calendar month (1st to end)' : 'ပြက္ခဒိန်လ (၁ ရက်နေ့မှ လကုန်)'}
+                </div>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={data.settings.useSalaryPeriod}
+              onChange={(e) => updateSettings({ useSalaryPeriod: e.target.checked })}
+              className="h-5 w-5 accent-cyan-400 shrink-0"
+            />
+          </div>
+          <MenuRow
+            icon="calendar_month"
+            title={getText(lang, 'salaryDayPick')}
+            rightText={lang === 'en' ? `Day ${data.settings.salaryDay}` : `${data.settings.salaryDay} ရက်`}
+            onClick={() => setSalarySheet(true)}
+          />
+        </div>
+      </section>
+      )}
+
+      {/* 6. Data */}
+      {showDataGroup && (
+      <section>
+        <h2 className="text-xs font-semibold text-[#9BB0C9] px-2 mb-2">{getText(lang, 'groupData')}</h2>
+        <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 divide-y divide-slate-400/10 overflow-hidden">
+          <MenuRow icon="storage" title={getText(lang, 'importExport')} subtitle="CSV / JSON" onClick={() => onOpenSection('importExport')} />
+          <MenuRow icon="history" title={getText(lang, 'history')} rightText={`${data.history.length}`} onClick={() => onOpenSection('history')} />
+          <div className="p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => setConfirmDemoDeleteOpen(true)}
+              className="min-h-[46px] px-3.5 rounded-2xl bg-rose-500/12 border border-rose-400/30 text-rose-200 hover:bg-rose-500/20 transition-colors flex items-center justify-center gap-2 text-xs font-semibold min-w-0"
+            >
+              <MSym name="delete_sweep" size={18} className="shrink-0" />
+              <span className="truncate">{getText(lang, 'deleteDemoData')}</span>
+              {demoItemCount > 0 && (
+                <span className="tabular-nums text-[11px] opacity-85 shrink-0">({demoItemCount})</span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={loadDemoData}
+              className="min-h-[46px] px-3.5 rounded-2xl bg-cyan-400/12 border border-cyan-400/30 text-cyan-200 hover:bg-cyan-400/20 transition-colors flex items-center justify-center gap-2 text-xs font-semibold min-w-0"
+            >
+              <MSym name="playlist_add" size={18} className="shrink-0" />
+              <span className="truncate">{getText(lang, 'loadDemoData')}</span>
+            </button>
+          </div>
+        </div>
+      </section>
+      )}
+
+      {/* About card */}
+      <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 px-4 py-3.5 flex items-center gap-3">
+        <div className="h-9 w-9 rounded-xl bg-slate-400/10 text-slate-300 flex items-center justify-center shrink-0">
+          <MSym name="info" size={20} />
+        </div>
+        <div>
+          <div className="text-sm font-medium text-[#E8EFF8]">ငွေစာရင်း Finance</div>
+          <div className="text-xs text-[#9BB0C9]">MMK (Ks / ကျပ်) · {currentThemeName} · Supabase finance_web_v1</div>
+        </div>
+      </div>
+
+      {/* Language Chooser Bottom Sheet (hidden until tapped) */}
+      <BottomSheet open={langSheetOpen} onClose={() => setLangSheetOpen(false)} title={getText(lang, 'language')}>
+        <div className="space-y-2.5">
+          {(
+            [
+              { id: 'my', title: 'မြန်မာ (Burmese)', desc: 'မူလဘာသာစကား' },
+              { id: 'en', title: 'English', desc: 'Switch all UI text to English' },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => {
+                updateSettings({ language: opt.id });
+                setLangSheetOpen(false);
+              }}
+              className={`w-full min-h-[60px] px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-left transition-colors ${
+                lang === opt.id ? 'bg-cyan-400/12 border-cyan-400/50' : 'bg-[#16243D] border-slate-400/12 hover:bg-[#1D2E4D]'
+              }`}
+            >
+              <div>
+                <div className="text-sm font-semibold text-[#E8EFF8]">{opt.title}</div>
+                <div className="text-xs text-[#9BB0C9]">{opt.desc}</div>
+              </div>
+              {lang === opt.id && <MSym name="check" size={20} className="text-cyan-300 shrink-0" />}
+            </button>
+          ))}
+        </div>
+      </BottomSheet>
+
+      {/* Theme Chooser Bottom Sheet (hidden until tapped) */}
+      <ThemePickerSheet
+        open={themeSheetOpen}
+        onClose={() => setThemeSheetOpen(false)}
+        currentThemeId={currentThemeId}
+        lang={lang}
+        onSelectTheme={(id) => updateSettings({ themeId: id })}
+      />
+
+      {/* Salary Day Picker Sheet */}
+      <BottomSheet open={salarySheet} onClose={() => setSalarySheet(false)} title={getText(lang, 'salaryDayPick')}>
+        <div className="grid grid-cols-7 gap-2">
+          {Array.from({ length: 28 }, (_, i) => i + 1).map((day) => (
+            <button
+              key={day}
+              type="button"
+              onClick={() => {
+                updateSettings({ salaryDay: day, useSalaryPeriod: true });
+                setSalarySheet(false);
+              }}
+              className={`h-11 rounded-xl text-xs font-semibold border tabular-nums ${
+                data.settings.salaryDay === day ? 'bg-cyan-400 text-[#061220] border-cyan-400' : 'bg-[#16243D] text-[#CBD5E1] border-slate-400/12'
+              }`}
+            >
+              {day}
+            </button>
+          ))}
+        </div>
+      </BottomSheet>
+
+      {/* PIN Sheet */}
+      <BottomSheet open={Boolean(pinSheet)} onClose={() => setPinSheet(null)} title={pinSheet === 'disable' ? getText(lang, 'pinDisable') : pinSheet === 'change' ? getText(lang, 'pinChange') : getText(lang, 'pinEnable')}>
+        <form onSubmit={handlePinSubmit} className="space-y-3.5">
+          {(pinSheet === 'change' || pinSheet === 'disable') && (
+            <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
+              <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Current PIN' : 'လက်ရှိ PIN'}</label>
+              <input type="password" inputMode="numeric" maxLength={6} value={currentPin} onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, ''))} className="w-full bg-transparent text-lg font-bold tracking-widest text-[#E8EFF8] mt-1 focus:outline-none" />
+            </div>
+          )}
+          {pinSheet !== 'disable' && (
+            <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
+              <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'New PIN (4–6 digits)' : 'PIN အသစ် (ဂဏန်း ၄ မှ ၆ လုံး)'}</label>
+              <input type="password" inputMode="numeric" maxLength={6} value={newPin} onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ''))} className="w-full bg-transparent text-lg font-bold tracking-widest text-[#E8EFF8] mt-1 focus:outline-none" />
+            </div>
+          )}
+          {pinErr && <p className="text-xs text-rose-300">{pinErr}</p>}
+          <button type="submit" className="w-full min-h-[46px] rounded-2xl bg-cyan-400 text-[#061220] text-sm font-bold">{getText(lang, 'confirm')}</button>
+        </form>
+      </BottomSheet>
+
+      {/* Supabase Auth Sheet */}
+      <BottomSheet open={Boolean(authSheet)} onClose={() => setAuthSheet(null)} title={authSheet === 'register' ? getText(lang, 'syncSignup') : getText(lang, 'syncLogin')}>
+        <form onSubmit={handleAuthSubmit} className="space-y-3">
+          {authSheet === 'register' && (
+            <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
+              <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Display Name' : 'အမည်'}</label>
+              <input type="text" value={displayName} onChange={(e) => setDisplayName(e.target.value)} className="w-full bg-transparent text-sm text-[#E8EFF8] mt-0.5 focus:outline-none" />
+            </div>
+          )}
+          <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
+            <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Email *' : 'အီးမေးလ် *'}</label>
+            <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="name@example.com" className="w-full bg-transparent text-sm text-[#E8EFF8] mt-0.5 focus:outline-none" />
+          </div>
+          <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
+            <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Password (min 6 chars) *' : 'စကားဝှက် (အနည်းဆုံး ၆ လုံး) *'}</label>
+            <input type="password" required minLength={6} value={password} onChange={(e) => setPassword(e.target.value)} className="w-full bg-transparent text-sm text-[#E8EFF8] mt-0.5 focus:outline-none" />
+          </div>
+          {authErr && <p className="text-xs text-rose-300">{authErr}</p>}
+          {authMsg && <p className="text-xs text-emerald-300">{authMsg}</p>}
+          <button type="submit" disabled={authLoading} className="w-full min-h-[46px] rounded-2xl bg-cyan-400 text-[#061220] text-sm font-bold disabled:opacity-50">
+            {authLoading ? (lang === 'en' ? 'Connecting...' : 'ချိတ်ဆက်နေသည်...') : authSheet === 'register' ? getText(lang, 'syncSignup') : getText(lang, 'syncLogin')}
+          </button>
+        </form>
+      </BottomSheet>
+
+      <BottomSheet
+        open={iosGuideOpen}
+        onClose={() => setIosGuideOpen(false)}
+        title={getText(lang, 'pwaInstall')}
+      >
+        <div className="space-y-3 text-sm text-[#CBD5E1] leading-relaxed">
+          {isIOS ? (
+            <p>
+              {lang === 'en' ? (
+                <>
+                  1. Tap <strong>Share</strong> in Safari.<br />
+                  2. Scroll down and select <strong>Add to Home Screen</strong>.
+                </>
+              ) : (
+                <>
+                  ၁။ Safari ရှိ <strong>Share</strong> ခလုတ်ကို နှိပ်ပါ။<br />
+                  ၂။ အောက်သို့ ဆင်းပြီး <strong>Add to Home Screen</strong> ကို ရွေးပါ။
+                </>
+              )}
+            </p>
+          ) : (
+            <p>
+              {lang === 'en' ? (
+                <>
+                  1. Open your browser menu (three dots or address bar icon).<br />
+                  2. Select <strong>Install app</strong> or <strong>Add to Home Screen</strong>.
+                </>
+              ) : (
+                <>
+                  ၁။ Browser Menu (အစက် ၃ စက် သို့မဟုတ် Address Bar အိုင်ကွန်) ကို ဖွင့်ပါ။<br />
+                  ၂။ <strong>Install app</strong> သို့မဟုတ် <strong>Add to Home Screen</strong> ကို ရွေးပါ။
+                </>
+              )}
+            </p>
+          )}
+        </div>
+      </BottomSheet>
+      <ConfirmDialog
+        open={confirmDemoDeleteOpen}
+        title={getText(lang, 'deleteDemoConfirmTitle')}
+        message={getText(lang, 'deleteDemoConfirmMsg')}
+        confirmLabel={getText(lang, 'deleteDemoData')}
+        onConfirm={() => {
+          deleteDemoData();
+          setConfirmDemoDeleteOpen(false);
+        }}
+        onCancel={() => setConfirmDemoDeleteOpen(false)}
+      />
+    </div>
+  );
+};

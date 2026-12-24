@@ -1,0 +1,1921 @@
+import { isValidThemeId } from './themes';
+import {
+  AppDataState,
+  AuthSession,
+  Debt,
+  PendingSyncConflict,
+  RecurringRule,
+  SyncConflict,
+  SyncConflictTrigger,
+  SyncErrorReason,
+  SyncSidePreview,
+  Transaction,
+  Wallet,
+} from '../types';
+import { computeTotalWalletBalance, computeWalletBalances } from './accounting';
+import { resolveMaterialSymbol } from './icons';
+import {
+  dedupeCanonicalWallets,
+  EMPTY_DEFAULT_WALLETS,
+  getCanonicalWalletKey,
+  hasRealUserRecords,
+  isDemoCleared,
+  isDemoRecord,
+  isWalletDemoOpening,
+  stripDemoFromState,
+} from '../data/seedData';
+
+// Exact Supabase backend & sync format matched from https://hanhtun34.github.io/finance-app/
+export const SB_URL =
+  (import.meta.env?.VITE_SUPABASE_URL || '').trim() || 'https://byhocfzwlbhzmkusnflx.supabase.co';
+export const SB_ANON =
+  (import.meta.env?.VITE_SUPABASE_ANON_KEY || '').trim() || 'sb_publishable_TTe0Edac7tcvgn77Kns6Vw_ix7AVHXY';
+
+export const SB_SESSION_KEY = 'ngweSyncSession';
+export const SYNC_TABLE = 'ai_studio_sync';
+export const SYNC_ROW_KEY = 'user_id';
+export const SYNC_ENVELOPE_KEY = 'finance_web_v1';
+const SB_DEVICE_KEY = 'ngweSayinDeviceId';
+const SB_META_KEY = 'ngweSyncLiveMeta';
+
+export interface SupabaseSyncRow {
+  data: Record<string, unknown> | string | null;
+  updated_at?: string;
+}
+
+export interface FinanceWebV1Envelope {
+  app: 'ngwe-sayin-finance-web';
+  version: 2;
+  savedAt: string;
+  deviceId: string;
+  hash: string;
+  data: {
+    profile: {
+      name: string;
+      avatarType?: 'icon' | 'animated' | 'photo';
+      avatarIcon?: string;
+      avatarAnimatedId?: 'coin' | 'wallet' | 'star' | 'wave';
+      avatarColor?: string;
+      avatarPhotoDataUrl?: string;
+      themeId?: string;
+    };
+    wallets: Array<{ id: string; name: string; icon: string; opening: number; color?: string; note?: string }>;
+    txs: Array<{
+      id: string;
+      type: 'income' | 'expense' | 'transfer';
+      amount: number;
+      wallet: string;
+      to?: string;
+      cat?: string;
+      date: string;
+      created: number;
+      updatedAt?: string;
+      note: string;
+      tags?: string[];
+      time?: string;
+      recurringId?: string;
+      debtId?: string;
+      _ts?: number;
+    }>;
+    debts: Array<{
+      id: string;
+      type?: 'payable' | 'receivable';
+      kind?: 'pay' | 'recv';
+      name: string;
+      amount: number;
+      paid: number;
+      dueDate?: string;
+      due?: string;
+      note?: string;
+      settled?: boolean;
+      updatedAt?: string;
+      _ts?: number;
+    }>;
+    recurring: Array<{
+      id: string;
+      title?: string;
+      name?: string;
+      type: 'income' | 'expense' | 'transfer';
+      amount: number;
+      wallet: string;
+      to?: string;
+      cat?: string;
+      frequency?: 'daily' | 'weekly' | 'monthly' | 'yearly';
+      day?: number;
+      nextDueDate?: string;
+      lastApplied?: string;
+      mode?: 'auto' | 'remind';
+      active?: boolean;
+      note?: string;
+      _ts?: number;
+    }>;
+    budget: number;
+    payday?: number;
+    categories?: AppDataState['categories'];
+    tags?: AppDataState['tags'];
+    budgets?: AppDataState['budgets'];
+    savingsGoals?: AppDataState['savingsGoals'];
+  };
+}
+
+// Map legacy Burmese category names from hanhtun34.github.io/finance-app/ to our default category IDs
+const LEGACY_CATEGORY_ALIASES: Record<string, string> = {
+  'အစားအသောက်': 'c_food',
+  'သွားလာရေး': 'c_transport',
+  'သယ်ယူပို့ဆောင်ရေး': 'c_transport',
+  'ဈေးဝယ်': 'c_shopping',
+  'ဘေလ်/ဝန်ဆောင်မှု': 'c_bills',
+  'အိမ်လခနှင့်ဘေလ်': 'c_bills',
+  'ကျန်းမာရေး': 'c_health',
+  'ပညာရေး': 'c_education',
+  'ဖျော်ဖြေရေး': 'c_entertain',
+  'ကော်ဖီနှင့်အဆာပြေ': 'c_coffee',
+  'လစာ': 'c_salary',
+  'အလွတ်တန်းဝင်ငွေ': 'c_freelance',
+  'ရင်းနှီးမြှုပ်နှံမှုအမြတ်': 'c_invest',
+  'လက်ဆောင်/မုန့်ဖိုး': 'c_gift',
+  'အခြားဝင်ငွေ': 'c_other_inc',
+  'အကြွေးပြန်ရ': 'c_other_inc',
+  'အကြွေးပြန်ဆပ်': 'c_other_exp',
+  'အခြား': 'c_other_exp',
+  'အထွေထွေ': 'c_other_exp',
+};
+
+export function getDeviceId(): string {
+  try {
+    let id = localStorage.getItem(SB_DEVICE_KEY);
+    if (!id) {
+      id = 'dev_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+      localStorage.setItem(SB_DEVICE_KEY, id);
+    }
+    return id;
+  } catch {
+    return 'dev_unknown';
+  }
+}
+
+export function loadSupabaseSession(): AuthSession | null {
+  try {
+    const raw = localStorage.getItem(SB_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AuthSession;
+    return parsed?.access_token && parsed?.user?.id ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSupabaseSession(session: AuthSession | null): void {
+  try {
+    if (session) localStorage.setItem(SB_SESSION_KEY, JSON.stringify(session));
+    else localStorage.removeItem(SB_SESSION_KEY);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export interface SyncBaselineMeta {
+  userId: string;
+  hash: string;
+  contentHash?: string;
+  savedAt?: string;
+}
+
+export function loadSyncMeta(userId?: string): SyncBaselineMeta | null {
+  try {
+    const raw = localStorage.getItem(SB_META_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SyncBaselineMeta;
+    if (!parsed || typeof parsed.userId !== 'string') return null;
+    if (userId && parsed.userId !== userId) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSyncMeta(
+  userId: string,
+  hash: string,
+  contentHash?: string,
+  savedAt?: string
+): void {
+  try {
+    const payload: SyncBaselineMeta = {
+      userId,
+      hash,
+      ...(contentHash ? { contentHash } : {}),
+      ...(savedAt ? { savedAt } : {}),
+    };
+    localStorage.setItem(SB_META_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore
+  }
+}
+
+export function computeDataHash(obj: unknown): string {
+  const str = JSON.stringify(obj);
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16);
+}
+
+export function classifySyncError(err: unknown, lang: 'my' | 'en'): {
+  reason: SyncErrorReason;
+  message: string;
+} {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const code = (err as { code?: string } | null)?.code || '';
+  const status = (err as { status?: number } | null)?.status;
+
+  if (code === 'SYNC_CONFLICT' || /SYNC_CONFLICT|conflict/i.test(raw)) {
+    return {
+      reason: 'conflict',
+      message:
+        lang === 'en'
+          ? 'Cloud data changed on another device. Please pull and resolve conflicts first.'
+          : 'Cloud တွင် အခြားစက်မှ အသစ်ပြင်ထားပါသည်။ Cloud မှ ဆွဲယူပြီး ပဋိပက္ခများကို အရင်ရွေးချယ်ပါ။',
+    };
+  }
+  if (
+    status === 401 ||
+    status === 403 ||
+    /401|403|jwt|token|expired|unauthorized|invalid login|permission denied|auth/i.test(raw)
+  ) {
+    return {
+      reason: 'auth',
+      message:
+        lang === 'en'
+          ? `Authentication failed or session expired (${raw || 'HTTP 401'}). Please sign in again.`
+          : `အကောင့်ဝင်ရောက်မှု သက်တမ်းကုန်ဆုံး သို့မဟုတ် မှားယွင်းနေပါသည် (${raw || 'HTTP 401'})။ ပြန်လည် Login ဝင်ပေးပါ။`,
+    };
+  }
+  if (
+    code === 'SYNC_NETWORK' ||
+    /failed to fetch|networkerror|network request failed|load failed|timeout|abort|econnrefused|offline/i.test(raw)
+  ) {
+    return {
+      reason: 'network',
+      message:
+        lang === 'en'
+          ? `Network connection failed (${raw || 'offline'}). Check internet and retry.`
+          : `အင်တာနက် / ကွန်ရက် ချိတ်ဆက်မှု မအောင်မြင်ပါ (${raw || 'offline'})။ ပြန်လည်ကြိုးစားပါ။`,
+    };
+  }
+  if (code === 'SYNC_NOT_FOUND' || /not_found|no finance_web_v1/i.test(raw)) {
+    return {
+      reason: 'not_found',
+      message:
+        lang === 'en'
+          ? 'No finance_web_v1 backup found for this account in Supabase yet.'
+          : 'ဤအကောင့်အတွက် Supabase တွင် finance_web_v1 ဒေတာ မရှိသေးပါ။',
+    };
+  }
+  if (code === 'SYNC_FORMAT' || /json|parse|format|invalid payload|object မဟုတ်ပါ/i.test(raw)) {
+    return {
+      reason: 'format',
+      message:
+        lang === 'en'
+          ? `Cloud data format could not be parsed: ${raw}`
+          : `Cloud ဒေတာပုံစံကို ဖတ်မရပါ: ${raw}`,
+    };
+  }
+  return {
+    reason: 'unknown',
+    message: raw || (lang === 'en' ? 'Unknown sync error.' : 'အမည်မသိ Sync အမှား ဖြစ်ပွားပါသည်။'),
+  };
+}
+
+async function sbFetch(path: string, session: AuthSession | null, opts: RequestInit = {}) {
+  const headers: Record<string, string> = {
+    apikey: SB_ANON,
+    'Content-Type': 'application/json',
+    ...((opts.headers as Record<string, string>) || {}),
+  };
+  if (session?.access_token) {
+    headers.Authorization = `Bearer ${session.access_token}`;
+  }
+  let r: Response;
+  try {
+    r = await fetch(SB_URL + path, { ...opts, headers });
+  } catch (e) {
+    const netErr = new Error(e instanceof Error ? e.message : 'Failed to fetch') as Error & { code?: string };
+    netErr.code = 'SYNC_NETWORK';
+    throw netErr;
+  }
+  const tx = await r.text();
+  let j: Record<string, unknown> | Array<Record<string, unknown>> | null = null;
+  if (tx) {
+    try {
+      j = JSON.parse(tx);
+    } catch {
+      const fmtErr = new Error(`Non-JSON response (HTTP ${r.status})`) as Error & { code?: string; status?: number };
+      fmtErr.code = r.ok ? 'SYNC_FORMAT' : undefined;
+      fmtErr.status = r.status;
+      if (r.ok) throw fmtErr;
+    }
+  }
+  if (!r.ok) {
+    const errObj = j && !Array.isArray(j) ? j : null;
+    const msg =
+      String(errObj?.msg || errObj?.message || errObj?.error_description || errObj?.error || '') ||
+      `HTTP ${r.status}`;
+    const httpErr = new Error(msg) as Error & { status?: number };
+    httpErr.status = r.status;
+    throw httpErr;
+  }
+  return j;
+}
+
+export async function sbFetchWithRefresh(
+  path: string,
+  session: AuthSession,
+  onSessionUpdate: (s: AuthSession) => void,
+  opts: RequestInit = {},
+  retried = false
+) {
+  try {
+    return await sbFetch(path, session, opts);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    const status = (e as { status?: number } | null)?.status;
+    if (!retried && session.refresh_token && (status === 401 || /401|jwt|token|expired/i.test(msg))) {
+      try {
+        const r = await fetch(`${SB_URL}/auth/v1/token?grant_type=refresh_token`, {
+          method: 'POST',
+          headers: { apikey: SB_ANON, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refresh_token: session.refresh_token }),
+        });
+        const j = await r.json().catch(() => null);
+        if (r.ok && j?.access_token) {
+          const next: AuthSession = {
+            access_token: j.access_token,
+            refresh_token: j.refresh_token || session.refresh_token,
+            user: j.user || session.user,
+          };
+          saveSupabaseSession(next);
+          onSessionUpdate(next);
+          return sbFetchWithRefresh(path, next, onSessionUpdate, opts, true);
+        }
+      } catch {
+        // fall through to throw original error
+      }
+    }
+    throw e;
+  }
+}
+
+export async function supabaseSignAuth(
+  email: string,
+  password: string,
+  isSignup: boolean
+): Promise<{ ok: boolean; session?: AuthSession; message?: string; error?: string }> {
+  try {
+    const j = (await sbFetch(
+      isSignup ? '/auth/v1/signup' : '/auth/v1/token?grant_type=password',
+      null,
+      {
+        method: 'POST',
+        body: JSON.stringify({ email: email.trim(), password }),
+      }
+    )) as Record<string, unknown> | null;
+
+    if (isSignup && !j?.access_token) {
+      return {
+        ok: true,
+        message: 'အကောင့်ဖွင့်ပြီးပါပြီ — အီးမေးလ် အတည်ပြုပြီးမှ Login ဝင်ပေးပါ။',
+      };
+    }
+
+    const session: AuthSession = {
+      access_token: String(j?.access_token || ''),
+      refresh_token: String(j?.refresh_token || ''),
+      user: (j?.user as AuthSession['user']) || { id: '', email },
+    };
+    saveSupabaseSession(session);
+    return { ok: true, session };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : 'Supabase auth failed' };
+  }
+}
+
+export async function supabaseLogout(session: AuthSession | null): Promise<void> {
+  if (session) {
+    try {
+      await sbFetch('/auth/v1/logout', session, { method: 'POST' });
+    } catch {
+      // ignore offline logout
+    }
+  }
+  saveSupabaseSession(null);
+}
+
+// Compute next due date for a legacy recurring rule using `day` (1-28)
+function computeNextDueDateFromDay(dayNum: number, lastApplied?: string): string {
+  const day = Math.max(1, Math.min(28, Math.round(dayNum) || 1));
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const currentMonthKey = `${y}-${pad(m + 1)}`;
+  if (lastApplied && lastApplied.slice(0, 7) >= currentMonthKey) {
+    const next = new Date(y, m + 1, day);
+    return `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}`;
+  }
+  const candidate = new Date(y, m, day);
+  return `${candidate.getFullYear()}-${pad(candidate.getMonth() + 1)}-${pad(candidate.getDate())}`;
+}
+
+function toIsoTimestamp(val: unknown, fallback: string): string {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    const d = new Date(val);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  if (typeof val === 'string' && val.trim()) {
+    const ms = Date.parse(val);
+    if (!Number.isNaN(ms)) return new Date(ms).toISOString();
+  }
+  return fallback;
+}
+
+function hasFinanceCollections(obj: Record<string, unknown>): boolean {
+  return (
+    Array.isArray(obj.wallets) ||
+    Array.isArray(obj.txs) ||
+    Array.isArray(obj.transactions) ||
+    Array.isArray(obj.debts) ||
+    Array.isArray(obj.recurring) ||
+    Array.isArray(obj.recurringRules) ||
+    Array.isArray(obj.budgets) ||
+    Array.isArray(obj.savingsGoals)
+  );
+}
+
+export type ExtractPayloadResult =
+  | {
+      status: 'ok';
+      payload: Record<string, unknown>;
+      savedAt: string | null;
+      variant: string;
+      warnings: string[];
+    }
+  | {
+      status: 'not_found';
+      warnings: string[];
+    }
+  | {
+      status: 'format_error';
+      error: string;
+      warnings: string[];
+    };
+
+// Handles ALL envelope/format variants from both this app and https://hanhtun34.github.io/finance-app/
+export function extractFinanceWebV1Payload(row: SupabaseSyncRow | null): ExtractPayloadResult {
+  const warnings: string[] = [];
+  if (!row) return { status: 'not_found', warnings };
+
+  let rowData: unknown = row.data;
+  if (typeof rowData === 'string') {
+    try {
+      rowData = JSON.parse(rowData);
+      warnings.push('Parsed stringified row.data JSON');
+    } catch (e) {
+      return {
+        status: 'format_error',
+        error: `row.data JSON parse error: ${e instanceof Error ? e.message : String(e)}`,
+        warnings,
+      };
+    }
+  }
+
+  if (!rowData || typeof rowData !== 'object' || Array.isArray(rowData)) {
+    return { status: 'not_found', warnings };
+  }
+
+  const root = rowData as Record<string, unknown>;
+  let rawSlot: unknown =
+    root.finance_web_v1 ?? root.financeWebV1 ?? root.finance_data ?? root.backup ?? null;
+  let variant = 'envelope';
+
+  if (rawSlot === null) {
+    if (hasFinanceCollections(root)) {
+      rawSlot = root;
+      variant = 'raw_root';
+    } else {
+      return { status: 'not_found', warnings };
+    }
+  }
+
+  if (typeof rawSlot === 'string') {
+    try {
+      rawSlot = JSON.parse(rawSlot);
+      warnings.push('Parsed stringified finance_web_v1 JSON');
+    } catch (e) {
+      return {
+        status: 'format_error',
+        error: `finance_web_v1 JSON parse error: ${e instanceof Error ? e.message : String(e)}`,
+        warnings,
+      };
+    }
+  }
+
+  if (!rawSlot || typeof rawSlot !== 'object' || Array.isArray(rawSlot)) {
+    return {
+      status: 'format_error',
+      error: 'finance_web_v1 is not a valid object',
+      warnings,
+    };
+  }
+
+  const slotObj = rawSlot as Record<string, unknown>;
+  const savedAt =
+    typeof slotObj.savedAt === 'string'
+      ? slotObj.savedAt
+      : typeof row.updated_at === 'string'
+      ? row.updated_at
+      : null;
+
+  // Variant 1: v2/v1 envelope with .data object
+  if (slotObj.data && typeof slotObj.data === 'object' && !Array.isArray(slotObj.data)) {
+    const inner = slotObj.data as Record<string, unknown>;
+    if (hasFinanceCollections(inner)) {
+      const ver = slotObj.version ? `v${slotObj.version}` : 'v1';
+      return { status: 'ok', payload: inner, savedAt, variant: `finance_web_v1_${ver}`, warnings };
+    }
+    // Defensive double-nested .data.data
+    if (inner.data && typeof inner.data === 'object' && !Array.isArray(inner.data)) {
+      const inner2 = inner.data as Record<string, unknown>;
+      if (hasFinanceCollections(inner2)) {
+        warnings.push('Unwrapped double-nested data.data envelope');
+        return { status: 'ok', payload: inner2, savedAt, variant: 'finance_web_v1_nested', warnings };
+      }
+    }
+    // Envelope exists with empty data object (e.g. brand new backup with 0 records)
+    return { status: 'ok', payload: inner, savedAt, variant: 'finance_web_v1_empty', warnings };
+  }
+
+  // Variant 2: Direct raw payload inside finance_web_v1 without outer .data wrapper
+  if (hasFinanceCollections(slotObj)) {
+    return {
+      status: 'ok',
+      payload: slotObj,
+      savedAt,
+      variant: variant === 'raw_root' ? 'raw_root' : 'finance_web_v1_flat',
+      warnings,
+    };
+  }
+
+  return {
+    status: 'format_error',
+    error: `Unrecognized finance_web_v1 keys: ${Object.keys(slotObj).slice(0, 8).join(', ')}`,
+    warnings,
+  };
+}
+
+// Convert our internal AppDataState -> exact finance_web_v1 payload
+// NEVER includes API keys, PIN, hiddenNotes, OR demo records!
+export function toFinanceWebV1Envelope(state: AppDataState): FinanceWebV1Envelope {
+  const catNameById = new Map(state.categories.map((c) => [c.id, c.name]));
+  const realBudgets = state.budgets.filter((b) => !isDemoRecord(b as unknown as Record<string, unknown> & { id: string; isDemo?: boolean }, 'budgets'));
+  const realTxs = state.transactions.filter((t) => !isDemoRecord(t as unknown as Record<string, unknown> & { id: string; isDemo?: boolean }, 'transactions'));
+  const realDebts = state.debts.filter((d) => !isDemoRecord(d as unknown as Record<string, unknown> & { id: string; isDemo?: boolean }, 'debts'));
+  const realRecurring = state.recurringRules.filter((r) => !isDemoRecord(r as unknown as Record<string, unknown> & { id: string; isDemo?: boolean }, 'recurringRules'));
+  const realTags = state.tags.filter((t) => !isDemoRecord(t as unknown as Record<string, unknown> & { id: string; isDemo?: boolean }, 'tags'));
+  const realGoals = state.savingsGoals.filter((g) => !isDemoRecord(g as unknown as Record<string, unknown> & { id: string; isDemo?: boolean }, 'savingsGoals'));
+
+  const totalBudget = realBudgets.reduce((s, b) => s + (Number(b.monthlyLimit) || 0), 0);
+
+  const rawPhoto = state.settings.avatarPhotoDataUrl;
+  const syncablePhoto =
+    typeof rawPhoto === 'string' && rawPhoto.length > 0 && rawPhoto.length <= 40000
+      ? rawPhoto
+      : undefined;
+
+  const safeData: FinanceWebV1Envelope['data'] = {
+    profile: {
+      name:
+        state.settings.profileName ||
+        state.settings.syncAccountName ||
+        state.settings.syncAccountEmail?.split('@')[0] ||
+        'User',
+      avatarType: state.settings.avatarType || 'animated',
+      avatarIcon: state.settings.avatarIcon || 'wallet',
+      avatarAnimatedId: state.settings.avatarAnimatedId || 'coin',
+      avatarColor: state.settings.avatarColor || '#22D3EE',
+      ...(state.settings.themeId && isValidThemeId(state.settings.themeId) ? { themeId: state.settings.themeId } : {}),
+      ...(syncablePhoto ? { avatarPhotoDataUrl: syncablePhoto } : {}),
+    },
+    wallets: state.wallets.map((w) => ({
+      id: w.id,
+      name: w.name,
+      icon: resolveMaterialSymbol(w.icon),
+      // Never push unmodified demo opening balances to cloud
+      opening: isWalletDemoOpening(w) ? 0 : Number(w.openingBalance) || 0,
+      color: w.color,
+      note: w.note || '',
+    })),
+    txs: realTxs.map((t) => ({
+      id: t.id,
+      type: t.type,
+      amount: Number(t.amount) || 0,
+      wallet: t.walletId,
+      to: t.toWalletId,
+      cat: t.categoryId ? catNameById.get(t.categoryId) || t.categoryId : undefined,
+      date: t.date,
+      time: t.time,
+      created: Date.parse(t.createdAt) || Date.parse(`${t.date}T${t.time || '00:00'}:00`) || Date.now(),
+      updatedAt: t.updatedAt,
+      _ts: Date.parse(t.updatedAt) || Date.now(),
+      note: t.note || '',
+      tags: t.tagIds || [],
+      recurringId: t.linkedRecurringId,
+      debtId: t.linkedDebtId,
+    })),
+    debts: realDebts.map((d) => ({
+      id: d.id,
+      type: d.type,
+      kind: d.type === 'receivable' ? 'recv' : 'pay',
+      name: d.person,
+      amount: Number(d.amount) || 0,
+      paid: Number(d.paidAmount) || 0,
+      dueDate: d.dueDate,
+      due: d.dueDate,
+      note: d.note || '',
+      settled: d.settled,
+      updatedAt: d.updatedAt,
+      _ts: Date.parse(d.updatedAt) || Date.now(),
+    })),
+    recurring: realRecurring.map((r) => ({
+      id: r.id,
+      title: r.title,
+      name: r.title,
+      type: r.type,
+      amount: Number(r.amount) || 0,
+      wallet: r.walletId,
+      to: r.toWalletId,
+      cat: r.categoryId ? catNameById.get(r.categoryId) || r.categoryId : undefined,
+      frequency: r.frequency,
+      day: Math.min(28, Math.max(1, Number((r.nextDueDate || '').slice(8, 10)) || 1)),
+      nextDueDate: r.nextDueDate,
+      lastApplied: r.lastPostedDate,
+      mode: r.mode,
+      active: r.active,
+      note: r.note || '',
+    })),
+    budget: totalBudget,
+    payday: state.settings.salaryDay,
+    categories: state.categories,
+    tags: realTags,
+    budgets: realBudgets,
+    savingsGoals: realGoals,
+  };
+
+  return {
+    app: 'ngwe-sayin-finance-web',
+    version: 2,
+    savedAt: new Date().toISOString(),
+    deviceId: getDeviceId(),
+    hash: computeDataHash(safeData),
+    data: safeData,
+  };
+}
+
+// Convert remote finance_web_v1 (either v2 or legacy hanhtun34.github.io/finance-app/) -> normalized records
+export function fromFinanceWebV1Data(
+  remote: Record<string, unknown>,
+  existing: AppDataState
+): {
+  wallets: Wallet[];
+  transactions: Transaction[];
+  debts: Debt[];
+  recurringRules: RecurringRule[];
+  categories: AppDataState['categories'];
+  tags: AppDataState['tags'];
+  budgets: AppDataState['budgets'];
+  savingsGoals: AppDataState['savingsGoals'];
+  warnings: string[];
+} {
+  const warnings: string[] = [];
+  const catByName = new Map(existing.categories.map((c) => [c.name.toLowerCase(), c.id]));
+  const catById = new Set(existing.categories.map((c) => c.id));
+  const nowIso = new Date().toISOString();
+
+  const resolveCategoryId = (rawCat: unknown, txType: string): string | undefined => {
+    if (txType === 'transfer') return undefined;
+    const str = typeof rawCat === 'string' ? rawCat.trim() : '';
+    if (!str) return undefined;
+    if (catById.has(str)) return str;
+    if (catByName.has(str.toLowerCase())) return catByName.get(str.toLowerCase());
+    if (LEGACY_CATEGORY_ALIASES[str]) return LEGACY_CATEGORY_ALIASES[str];
+    return txType === 'income' ? 'c_other_inc' : 'c_other_exp';
+  };
+
+  const rawWallets = Array.isArray(remote.wallets) ? remote.wallets : [];
+  const wallets: Wallet[] = [];
+  for (let i = 0; i < rawWallets.length; i++) {
+    const w = rawWallets[i] as Record<string, unknown> | null;
+    if (!w || typeof w !== 'object') {
+      warnings.push(`Skipped invalid wallet #${i + 1}`);
+      continue;
+    }
+    const id = String(w.id || `w_rem_${i}`);
+    const opening = Number(w.opening ?? w.openingBalance ?? 0);
+    wallets.push({
+      id,
+      name: String(w.name || id),
+      icon: resolveMaterialSymbol(typeof w.icon === 'string' ? w.icon : undefined),
+      color: typeof w.color === 'string' && w.color ? w.color : '#22D3EE',
+      openingBalance: Number.isFinite(opening) ? opening : 0,
+      note: typeof w.note === 'string' ? w.note : '',
+      isDefault: Boolean(w.isDefault),
+      demoOpeningApplied: typeof w.demoOpeningApplied === 'boolean' ? w.demoOpeningApplied : undefined,
+      createdAt: toIsoTimestamp(w.createdAt ?? w._ts, nowIso),
+    });
+  }
+
+  const fallbackWalletId = wallets[0]?.id || existing.wallets[0]?.id || 'w_cash';
+
+  const rawTxs = Array.isArray(remote.txs)
+    ? remote.txs
+    : Array.isArray(remote.transactions)
+    ? remote.transactions
+    : [];
+  const transactions: Transaction[] = [];
+  for (let i = 0; i < rawTxs.length; i++) {
+    const t = rawTxs[i] as Record<string, unknown> | null;
+    if (!t || typeof t !== 'object') {
+      warnings.push(`Skipped invalid transaction #${i + 1}`);
+      continue;
+    }
+    const amt = Number(t.amount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      warnings.push(`Skipped tx ${String(t.id || i + 1)}: invalid amount`);
+      continue;
+    }
+    const txType: Transaction['type'] =
+      t.type === 'income' || t.type === 'expense' || t.type === 'transfer' ? t.type : 'expense';
+    const dRaw = typeof t.date === 'string' ? t.date.trim() : '';
+    const dStr = /^\d{4}-\d{2}-\d{2}/.test(dRaw) ? dRaw.slice(0, 10) : nowIso.slice(0, 10);
+    const createdIso = toIsoTimestamp(t.created ?? t.createdAt, `${dStr}T09:00:00.000Z`);
+    const updatedIso = toIsoTimestamp(t.updatedAt ?? t._ts ?? t.created, createdIso);
+    const timeStr =
+      typeof t.time === 'string' && /^\d{2}:\d{2}/.test(t.time)
+        ? t.time.slice(0, 5)
+        : new Date(createdIso).toTimeString().slice(0, 5);
+
+    transactions.push({
+      id: String(t.id || `tx_rem_${i}_${dStr}`),
+      type: txType,
+      amount: amt,
+      walletId: String(t.wallet ?? t.walletId ?? fallbackWalletId),
+      toWalletId: t.to || t.toWalletId ? String(t.to ?? t.toWalletId) : undefined,
+      categoryId: resolveCategoryId(t.cat ?? t.categoryId, txType),
+      date: dStr,
+      time: timeStr,
+      note: String(t.note || ''),
+      tagIds: Array.isArray(t.tags)
+        ? t.tags.map(String)
+        : Array.isArray(t.tagIds)
+        ? t.tagIds.map(String)
+        : [],
+      linkedRecurringId:
+        typeof t.recurringId === 'string'
+          ? t.recurringId
+          : typeof t.linkedRecurringId === 'string'
+          ? t.linkedRecurringId
+          : undefined,
+      linkedDebtId:
+        typeof t.debtId === 'string'
+          ? t.debtId
+          : typeof t.linkedDebtId === 'string'
+          ? t.linkedDebtId
+          : undefined,
+      isDemo: typeof t.isDemo === 'boolean' ? t.isDemo : undefined,
+      createdAt: createdIso,
+      updatedAt: updatedIso,
+    });
+  }
+
+  const rawDebts = Array.isArray(remote.debts) ? remote.debts : [];
+  const debts: Debt[] = [];
+  for (let i = 0; i < rawDebts.length; i++) {
+    const d = rawDebts[i] as Record<string, unknown> | null;
+    if (!d || typeof d !== 'object') {
+      warnings.push(`Skipped invalid debt #${i + 1}`);
+      continue;
+    }
+    const amt = Number(d.amount);
+    if (!Number.isFinite(amt) || amt < 0) {
+      warnings.push(`Skipped debt ${String(d.id || i + 1)}: invalid amount`);
+      continue;
+    }
+    const paid = Number(d.paid ?? d.paidAmount ?? 0);
+    const kind = d.type === 'receivable' || d.kind === 'recv' ? 'receivable' : 'payable';
+    const dueRaw = typeof d.dueDate === 'string' && d.dueDate ? d.dueDate : typeof d.due === 'string' ? d.due : '';
+    const dueDate = /^\d{4}-\d{2}-\d{2}/.test(dueRaw) ? dueRaw.slice(0, 10) : nowIso.slice(0, 10);
+    const upd = toIsoTimestamp(d.updatedAt ?? d._ts, nowIso);
+    debts.push({
+      id: String(d.id || `d_rem_${i}`),
+      type: kind,
+      person: String(d.name ?? d.person ?? 'Unknown'),
+      amount: amt,
+      paidAmount: Number.isFinite(paid) ? Math.min(amt, Math.max(0, paid)) : 0,
+      dueDate,
+      note: typeof d.note === 'string' ? d.note : '',
+      settled: Boolean(d.settled || (Number.isFinite(paid) && paid >= amt && amt > 0)),
+      payments: Array.isArray(d.payments) ? (d.payments as Debt['payments']) : [],
+      isDemo: typeof d.isDemo === 'boolean' ? d.isDemo : undefined,
+      createdAt: toIsoTimestamp(d.createdAt ?? upd, upd),
+      updatedAt: upd,
+    });
+  }
+
+  const rawRecurring = Array.isArray(remote.recurring)
+    ? remote.recurring
+    : Array.isArray(remote.recurringRules)
+    ? remote.recurringRules
+    : [];
+  const recurringRules: RecurringRule[] = [];
+  for (let i = 0; i < rawRecurring.length; i++) {
+    const r = rawRecurring[i] as Record<string, unknown> | null;
+    if (!r || typeof r !== 'object') {
+      warnings.push(`Skipped invalid recurring rule #${i + 1}`);
+      continue;
+    }
+    const amt = Number(r.amount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      warnings.push(`Skipped recurring ${String(r.id || i + 1)}: invalid amount`);
+      continue;
+    }
+    const rType: RecurringRule['type'] =
+      r.type === 'income' || r.type === 'transfer' ? r.type : 'expense';
+    const nextDue =
+      typeof r.nextDueDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(r.nextDueDate)
+        ? r.nextDueDate.slice(0, 10)
+        : computeNextDueDateFromDay(Number(r.day) || 1, typeof r.lastApplied === 'string' ? r.lastApplied : undefined);
+    const freq: RecurringRule['frequency'] =
+      r.frequency === 'daily' || r.frequency === 'weekly' || r.frequency === 'yearly'
+        ? r.frequency
+        : 'monthly';
+    recurringRules.push({
+      id: String(r.id || `r_rem_${i}`),
+      title: String(r.title ?? r.name ?? 'Recurring'),
+      type: rType,
+      amount: amt,
+      walletId: String(r.wallet ?? r.walletId ?? fallbackWalletId),
+      toWalletId: r.to || r.toWalletId ? String(r.to ?? r.toWalletId) : undefined,
+      categoryId: resolveCategoryId(r.cat ?? r.categoryId, rType),
+      frequency: freq,
+      nextDueDate: nextDue,
+      lastPostedDate: typeof r.lastApplied === 'string' ? r.lastApplied : typeof r.lastPostedDate === 'string' ? r.lastPostedDate : undefined,
+      mode: r.mode === 'auto' ? 'auto' : 'remind',
+      active: r.active !== false,
+      note: typeof r.note === 'string' ? r.note : '',
+      tagIds: Array.isArray(r.tagIds) ? r.tagIds.map(String) : [],
+      isDemo: typeof r.isDemo === 'boolean' ? r.isDemo : undefined,
+      createdAt: toIsoTimestamp(r.createdAt ?? r._ts, nowIso),
+    });
+  }
+
+  return {
+    wallets,
+    transactions,
+    debts,
+    recurringRules,
+    categories: Array.isArray(remote.categories) ? (remote.categories as AppDataState['categories']) : [],
+    tags: Array.isArray(remote.tags) ? (remote.tags as AppDataState['tags']) : [],
+    budgets: Array.isArray(remote.budgets) ? (remote.budgets as AppDataState['budgets']) : [],
+    savingsGoals: Array.isArray(remote.savingsGoals) ? (remote.savingsGoals as AppDataState['savingsGoals']) : [],
+    warnings,
+  };
+}
+
+function parseRowDataObject(data: SupabaseSyncRow['data'] | undefined): Record<string, unknown> {
+  if (!data) return {};
+  if (typeof data === 'string') {
+    try {
+      const parsed = JSON.parse(data);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? { ...(parsed as Record<string, unknown>) }
+        : {};
+    } catch {
+      return {};
+    }
+  }
+  if (typeof data === 'object' && !Array.isArray(data)) {
+    return { ...data };
+  }
+  return {};
+}
+
+export async function fetchSupabaseSyncRow(
+  session: AuthSession,
+  onSessionUpdate: (s: AuthSession) => void
+): Promise<SupabaseSyncRow | null> {
+  const rows = (await sbFetchWithRefresh(
+    `/rest/v1/${SYNC_TABLE}?select=data,updated_at&${SYNC_ROW_KEY}=eq.${encodeURIComponent(session.user.id)}&order=updated_at.desc.nullslast`,
+    session,
+    onSessionUpdate
+  )) as SupabaseSyncRow[] | null;
+  if (!rows || rows.length === 0) return null;
+  if (rows.length === 1) return rows[0];
+  // Defensive read-only selection if legacy duplicates ever existed — never deletes or forks cloud data
+  const withCanonicalKey = rows.find((r) => {
+    const obj = parseRowDataObject(r.data);
+    return obj[SYNC_ENVELOPE_KEY] != null;
+  });
+  return withCanonicalKey || rows[0];
+}
+
+// Single-copy optimistic write to ai_studio_sync[user_id].data.finance_web_v1
+// - Never writes a second table, second row, or alternate envelope key
+// - Idempotent: skips redundant network write if cloud hash already matches
+export async function pushFinanceWebV1(
+  session: AuthSession,
+  onSessionUpdate: (s: AuthSession) => void,
+  state: AppDataState,
+  existingRow: SupabaseSyncRow | null
+): Promise<{ savedAt: string; hash: string; pushedCount: number; row: SupabaseSyncRow; skippedUnchanged?: boolean }> {
+  const envelope = toFinanceWebV1Envelope(state);
+  const pushedCount =
+    envelope.data.txs.length +
+    envelope.data.debts.length +
+    envelope.data.recurring.length +
+    (envelope.data.budgets?.length || 0) +
+    (envelope.data.savingsGoals?.length || 0);
+
+  const baseData = parseRowDataObject(existingRow?.data);
+
+  // Idempotency: if the single finance_web_v1 envelope already holds the exact same hash, do not write again
+  const existingEnvelope = baseData[SYNC_ENVELOPE_KEY];
+  const contentHash = computeCanonicalContentHash(state);
+  if (
+    existingRow &&
+    existingEnvelope &&
+    typeof existingEnvelope === 'object' &&
+    !Array.isArray(existingEnvelope) &&
+    (existingEnvelope as Record<string, unknown>).hash === envelope.hash
+  ) {
+    const existingSavedAt =
+      typeof (existingEnvelope as Record<string, unknown>).savedAt === 'string'
+        ? String((existingEnvelope as Record<string, unknown>).savedAt)
+        : existingRow.updated_at || envelope.savedAt;
+    saveSyncMeta(session.user.id, envelope.hash, contentHash, existingSavedAt);
+    return {
+      savedAt: existingSavedAt,
+      hash: envelope.hash,
+      pushedCount,
+      row: existingRow,
+      skippedUnchanged: true,
+    };
+  }
+
+  // Strictly write ONLY the single canonical key "finance_web_v1"
+  baseData[SYNC_ENVELOPE_KEY] = envelope;
+  const nextUpdatedAt = new Date().toISOString();
+
+  if (existingRow) {
+    const filter = existingRow.updated_at
+      ? `${SYNC_ROW_KEY}=eq.${encodeURIComponent(session.user.id)}&updated_at=eq.${encodeURIComponent(existingRow.updated_at)}`
+      : `${SYNC_ROW_KEY}=eq.${encodeURIComponent(session.user.id)}&updated_at=is.null`;
+
+    const rows = (await sbFetchWithRefresh(
+      `/rest/v1/${SYNC_TABLE}?${filter}`,
+      session,
+      onSessionUpdate,
+      {
+        method: 'PATCH',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({ data: baseData, updated_at: nextUpdatedAt }),
+      }
+    )) as SupabaseSyncRow[] | null;
+
+    if (!rows || rows.length === 0) {
+      const err = new Error('SYNC_CONFLICT') as Error & { code?: string };
+      err.code = 'SYNC_CONFLICT';
+      throw err;
+    }
+    saveSyncMeta(session.user.id, envelope.hash, contentHash, envelope.savedAt);
+    return { savedAt: envelope.savedAt, hash: envelope.hash, pushedCount, row: rows[0] };
+  }
+
+  // No row exists yet for this user_id: create the single row (never upsert-overwrite a race-created row)
+  try {
+    const rows = (await sbFetchWithRefresh(
+      `/rest/v1/${SYNC_TABLE}`,
+      session,
+      onSessionUpdate,
+      {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({
+          [SYNC_ROW_KEY]: session.user.id,
+          data: baseData,
+          updated_at: nextUpdatedAt,
+        }),
+      }
+    )) as SupabaseSyncRow[] | null;
+    saveSyncMeta(session.user.id, envelope.hash, contentHash, envelope.savedAt);
+    return {
+      savedAt: envelope.savedAt,
+      hash: envelope.hash,
+      pushedCount,
+      row: rows?.[0] || { data: baseData, updated_at: nextUpdatedAt },
+    };
+  } catch (e) {
+    const rawMsg = e instanceof Error ? e.message : '';
+    if (/duplicate|23505|unique|conflict/i.test(rawMsg)) {
+      const err = new Error('SYNC_CONFLICT') as Error & { code?: string };
+      err.code = 'SYNC_CONFLICT';
+      throw err;
+    }
+    throw e;
+  }
+}
+
+// Merge remote cloud data safely:
+// 1. Never deletes real user data.
+// 2. If remote contains ANY real (non-demo) records, automatically removes local demo records so they cannot mask real data.
+// 3. Never resurrects demo records when demoCleared / dismissedDemoIds / dismissedDemoSignatures are set OR when remote has real data.
+export function mergeCollectionsSafe(
+  local: AppDataState,
+  remoteRaw: Record<string, unknown>
+): {
+  mergedPartial: Partial<AppDataState>;
+  conflicts: SyncConflict[];
+  pulledCount: number;
+  demoStrippedCount: number;
+  walletMergedCount: number;
+  walletMovedCount: number;
+  warnings: string[];
+} {
+  const remote = fromFinanceWebV1Data(remoteRaw, local);
+  const remoteHasReal = hasRealUserRecords({
+    wallets: remote.wallets,
+    transactions: remote.transactions as unknown as Array<{ id: string; isDemo?: boolean } & Record<string, unknown>>,
+    debts: remote.debts as unknown as Array<{ id: string; isDemo?: boolean } & Record<string, unknown>>,
+    recurringRules: remote.recurringRules as unknown as Array<{ id: string; isDemo?: boolean } & Record<string, unknown>>,
+    budgets: remote.budgets as unknown as Array<{ id: string; isDemo?: boolean } & Record<string, unknown>>,
+    savingsGoals: remote.savingsGoals as unknown as Array<{ id: string; isDemo?: boolean } & Record<string, unknown>>,
+  });
+
+  // If real synced data exists, clear local demo records first so demo data never masks real data
+  let workingLocal = local;
+  let demoStrippedCount = 0;
+  if (remoteHasReal) {
+    const stripped = stripDemoFromState(local);
+    workingLocal = stripped.next;
+    demoStrippedCount = stripped.removedCount;
+  }
+
+  const blockDemoIncoming = isDemoCleared(workingLocal) || remoteHasReal;
+  const dismissedIds = new Set(workingLocal.dismissedDemoIds || []);
+  const dismissedSigs = new Set(workingLocal.dismissedDemoSignatures || []);
+  const conflicts: SyncConflict[] = [];
+  let pulledCount = 0;
+
+  const isBlockedRemote = (
+    item: { id: string; isDemo?: boolean } & Record<string, unknown>,
+    kind: 'transactions' | 'tags' | 'budgets' | 'recurringRules' | 'debts' | 'savingsGoals'
+  ): boolean => {
+    if (dismissedIds.has(item.id) && item.isDemo !== false) return true;
+    if (blockDemoIncoming && isDemoRecord(item, kind, dismissedIds, dismissedSigs)) return true;
+    return false;
+  };
+
+  const mergeById = <T extends { id: string; updatedAt?: string }>(
+    coll: SyncConflict['collection'],
+    locArr: T[],
+    remArr: T[],
+    demoKind?: 'transactions' | 'debts' | 'recurringRules'
+  ): T[] => {
+    const map = new Map<string, T>();
+    for (const item of locArr) map.set(item.id, item);
+
+    for (const rItem of remArr) {
+      if (
+        demoKind &&
+        !map.has(rItem.id) &&
+        isBlockedRemote(rItem as unknown as { id: string; isDemo?: boolean } & Record<string, unknown>, demoKind)
+      ) {
+        continue;
+      }
+      const lItem = map.get(rItem.id);
+      if (!lItem) {
+        map.set(rItem.id, rItem);
+        pulledCount++;
+        continue;
+      }
+      const lHash = computeDataHash(lItem);
+      const rHash = computeDataHash(rItem);
+      if (lHash === rHash) continue;
+
+      const lTime = lItem.updatedAt ? Date.parse(lItem.updatedAt) : 0;
+      const rTime = rItem.updatedAt ? Date.parse(rItem.updatedAt) : 0;
+      if (rTime > lTime && lTime > 0) {
+        // Remote is strictly newer
+        map.set(rItem.id, rItem);
+        pulledCount++;
+      } else if (lTime > rTime && rTime > 0) {
+        // Local is strictly newer — keep local
+        continue;
+      } else {
+        // Ambiguous timestamps — surface conflict for user choice instead of silent overwrite
+        conflicts.push({
+          collection: coll,
+          id: rItem.id,
+          local: lItem as unknown as Record<string, unknown>,
+          remote: rItem as unknown as Record<string, unknown>,
+        });
+      }
+    }
+    return Array.from(map.values());
+  };
+
+  const mergeSimple = <T extends { id: string }>(
+    locArr: T[],
+    remArr: T[],
+    demoKind?: 'tags' | 'budgets' | 'savingsGoals'
+  ): T[] => {
+    const map = new Map<string, T>();
+    for (const i of locArr) map.set(i.id, i);
+    for (const r of remArr) {
+      if (
+        demoKind &&
+        !map.has(r.id) &&
+        isBlockedRemote(r as unknown as { id: string; isDemo?: boolean } & Record<string, unknown>, demoKind)
+      ) {
+        continue;
+      }
+      if (!map.has(r.id)) {
+        map.set(r.id, r);
+        pulledCount++;
+      }
+    }
+    return Array.from(map.values());
+  };
+
+  // Remap remote wallet IDs & references to the 4 canonical default IDs BEFORE merging by ID
+  // so e.g. synced "ဘဏ်အကောင့်" never duplicates local "ဘဏ်" (w_bank).
+  const remoteWalletIdMap = new Map<string, string>();
+  const normalizedRemoteWallets: Wallet[] = [];
+  const seenRemoteCanon = new Set<string>();
+  for (const rw of remote.wallets) {
+    const canon = getCanonicalWalletKey(rw);
+    if (canon) {
+      if (rw.id !== canon) remoteWalletIdMap.set(rw.id, canon);
+      if (seenRemoteCanon.has(canon)) {
+        // Combine duplicate remote canonical wallets (sum non-demo opening balance safely)
+        const idx = normalizedRemoteWallets.findIndex((x) => x.id === canon);
+        if (idx >= 0) {
+          const prevW = normalizedRemoteWallets[idx];
+          const addBal = isWalletDemoOpening(rw) ? 0 : Number(rw.openingBalance) || 0;
+          const baseBal = isWalletDemoOpening(prevW) ? 0 : Number(prevW.openingBalance) || 0;
+          normalizedRemoteWallets[idx] = {
+            ...prevW,
+            openingBalance: baseBal + addBal,
+            demoOpeningApplied: baseBal + addBal === 0 ? prevW.demoOpeningApplied : false,
+          };
+        }
+        continue;
+      }
+      seenRemoteCanon.add(canon);
+      normalizedRemoteWallets.push({ ...rw, id: canon, isDefault: true });
+    } else {
+      normalizedRemoteWallets.push(rw);
+    }
+  }
+  const mapRemoteWalletRef = (id?: string): string | undefined => {
+    if (!id) return id;
+    if (remoteWalletIdMap.has(id)) return remoteWalletIdMap.get(id);
+    return getCanonicalWalletKey({ id, name: id }) || id;
+  };
+  const normalizedRemoteTxs: Transaction[] = remote.transactions.map((t) => ({
+    ...t,
+    walletId: mapRemoteWalletRef(t.walletId) || t.walletId,
+    toWalletId: t.toWalletId ? mapRemoteWalletRef(t.toWalletId) : undefined,
+  }));
+  const normalizedRemoteDebts: Debt[] = remote.debts.map((d) => ({
+    ...d,
+    walletId: d.walletId ? mapRemoteWalletRef(d.walletId) : undefined,
+    payments: (d.payments || []).map((p) => ({
+      ...p,
+      walletId: p.walletId ? mapRemoteWalletRef(p.walletId) : undefined,
+    })),
+  }));
+  const normalizedRemoteRecurring: RecurringRule[] = remote.recurringRules.map((r) => ({
+    ...r,
+    walletId: mapRemoteWalletRef(r.walletId) || r.walletId,
+    toWalletId: r.toWalletId ? mapRemoteWalletRef(r.toWalletId) : undefined,
+  }));
+  const normalizedRemoteGoals = remote.savingsGoals.map((g) => ({
+    ...g,
+    walletId: g.walletId ? mapRemoteWalletRef(g.walletId) : undefined,
+    contributions: (g.contributions || []).map((c) => ({
+      ...c,
+      walletId: mapRemoteWalletRef(c.walletId) || c.walletId,
+    })),
+  }));
+
+  // Also ensure local is canonicalized before matching IDs
+  const localCanon = dedupeCanonicalWallets({
+    wallets: workingLocal.wallets,
+    transactions: workingLocal.transactions,
+    recurringRules: workingLocal.recurringRules,
+    debts: workingLocal.debts,
+    savingsGoals: workingLocal.savingsGoals,
+  });
+
+  // Merge wallets safely: empty/demo local defaults must NEVER mask real synced opening balances,
+  // and empty remote defaults must NEVER wipe local real opening balances.
+  let remoteCanonicalMergedCount = 0;
+  const walletMap = new Map<string, Wallet>();
+  for (const lw of localCanon.wallets) walletMap.set(lw.id, lw);
+  for (const rw of normalizedRemoteWallets) {
+    const lw = walletMap.get(rw.id);
+    if (!lw) {
+      walletMap.set(rw.id, rw);
+      pulledCount++;
+      continue;
+    }
+    const wasRemapped = Array.from(remoteWalletIdMap.values()).includes(rw.id);
+    const localRealBal = isWalletDemoOpening(lw) ? 0 : Number(lw.openingBalance) || 0;
+    const remoteRealBal = isWalletDemoOpening(rw) ? 0 : Number(rw.openingBalance) || 0;
+    if (wasRemapped) remoteCanonicalMergedCount++;
+
+    if (localRealBal === remoteRealBal) {
+      // Keep canonical name/default flag, preserve local styling if already set
+      continue;
+    }
+    if (localRealBal === 0 && remoteRealBal !== 0) {
+      walletMap.set(rw.id, {
+        ...lw,
+        openingBalance: remoteRealBal,
+        demoOpeningApplied: false,
+      });
+      pulledCount++;
+    } else if (remoteRealBal === 0 && localRealBal !== 0) {
+      // Keep local non-zero real balance safely
+      continue;
+    } else {
+      // Both have distinct non-zero real opening balances -> surface conflict instead of silent overwrite
+      conflicts.push({
+        collection: 'wallets',
+        id: rw.id,
+        local: lw as unknown as Record<string, unknown>,
+        remote: rw as unknown as Record<string, unknown>,
+      });
+    }
+  }
+  const mergedWalletsRaw = Array.from(walletMap.values());
+  const mergedTxsRaw = mergeById('transactions', localCanon.transactions, normalizedRemoteTxs, 'transactions');
+  const mergedDebtsRaw = mergeById('debts', localCanon.debts, normalizedRemoteDebts, 'debts');
+  const mergedRecurringRaw = mergeById('recurringRules', localCanon.recurringRules, normalizedRemoteRecurring, 'recurringRules');
+  const mergedGoalsRaw = mergeSimple(localCanon.savingsGoals, normalizedRemoteGoals, 'savingsGoals');
+
+  // Final canonical pass to enforce exact 4 default wallet names (ငွေသား, KPay, Wave, ဘဏ်) & zero duplicates
+  const finalCanon = dedupeCanonicalWallets({
+    wallets: mergedWalletsRaw,
+    transactions: mergedTxsRaw,
+    recurringRules: mergedRecurringRaw,
+    debts: mergedDebtsRaw,
+    savingsGoals: mergedGoalsRaw,
+  });
+
+  // Merge profile fields non-destructively (never wipe local photo if remote omits it)
+  const remProfile =
+    remoteRaw.profile && typeof remoteRaw.profile === 'object' && !Array.isArray(remoteRaw.profile)
+      ? (remoteRaw.profile as Record<string, unknown>)
+      : null;
+  let mergedSettings: AppDataState['settings'] | undefined;
+  if (remProfile) {
+    const nextSettings = { ...workingLocal.settings };
+    if (typeof remProfile.name === 'string' && remProfile.name.trim() && !nextSettings.profileName) {
+      nextSettings.profileName = remProfile.name.trim();
+    }
+    if (
+      remProfile.avatarType === 'icon' ||
+      remProfile.avatarType === 'animated' ||
+      remProfile.avatarType === 'photo'
+    ) {
+      nextSettings.avatarType = remProfile.avatarType;
+    }
+    if (typeof remProfile.avatarIcon === 'string' && remProfile.avatarIcon) {
+      nextSettings.avatarIcon = remProfile.avatarIcon;
+    }
+    if (
+      remProfile.avatarAnimatedId === 'coin' ||
+      remProfile.avatarAnimatedId === 'wallet' ||
+      remProfile.avatarAnimatedId === 'star' ||
+      remProfile.avatarAnimatedId === 'wave'
+    ) {
+      nextSettings.avatarAnimatedId = remProfile.avatarAnimatedId;
+    }
+    if (typeof remProfile.avatarColor === 'string' && remProfile.avatarColor) {
+      nextSettings.avatarColor = remProfile.avatarColor;
+    }
+    if (
+      typeof remProfile.avatarPhotoDataUrl === 'string' &&
+      remProfile.avatarPhotoDataUrl.startsWith('data:image/') &&
+      remProfile.avatarPhotoDataUrl.length <= 40000
+    ) {
+      nextSettings.avatarPhotoDataUrl = remProfile.avatarPhotoDataUrl;
+    }
+    if (isValidThemeId(remProfile.themeId)) {
+      nextSettings.themeId = remProfile.themeId;
+    }
+    mergedSettings = nextSettings;
+  }
+
+  return {
+    mergedPartial: {
+      wallets: finalCanon.wallets,
+      transactions: finalCanon.transactions,
+      debts: finalCanon.debts,
+      recurringRules: finalCanon.recurringRules,
+      categories: mergeSimple(workingLocal.categories, remote.categories),
+      tags: mergeSimple(workingLocal.tags, remote.tags, 'tags'),
+      budgets: mergeSimple(workingLocal.budgets, remote.budgets, 'budgets'),
+      savingsGoals: finalCanon.savingsGoals,
+      ...(mergedSettings ? { settings: mergedSettings } : {}),
+      demoStatus: workingLocal.demoStatus,
+      demoCleared: workingLocal.demoCleared,
+      dismissedDemoIds: workingLocal.dismissedDemoIds,
+      dismissedDemoSignatures: workingLocal.dismissedDemoSignatures,
+    },
+    conflicts,
+    pulledCount,
+    demoStrippedCount,
+    walletMergedCount:
+      localCanon.mergedCount +
+      finalCanon.mergedCount +
+      remoteCanonicalMergedCount +
+      (remote.wallets.length - normalizedRemoteWallets.length),
+    walletMovedCount:
+      localCanon.movedRecordCount +
+      finalCanon.movedRecordCount +
+      remote.transactions.filter((t) => remoteWalletIdMap.has(t.walletId) || (t.toWalletId && remoteWalletIdMap.has(t.toWalletId))).length,
+    warnings: [
+      ...remote.warnings,
+      ...finalCanon.mergeDetails.map((d) => `Merged duplicate wallet into ${d.canonicalName}: ${d.mergedFrom.join(', ')}`),
+    ],
+  };
+}
+
+function getNormalizedRealState(state: AppDataState): { cleanState: AppDataState; demoStrippedCount: number } {
+  const stripped = stripDemoFromState(state);
+  const canon = dedupeCanonicalWallets({
+    wallets: stripped.next.wallets,
+    transactions: stripped.next.transactions,
+    recurringRules: stripped.next.recurringRules,
+    debts: stripped.next.debts,
+    savingsGoals: stripped.next.savingsGoals,
+  });
+  return {
+    demoStrippedCount: stripped.removedCount,
+    cleanState: {
+      ...stripped.next,
+      wallets: canon.wallets,
+      transactions: canon.transactions,
+      recurringRules: canon.recurringRules,
+      debts: canon.debts,
+      savingsGoals: canon.savingsGoals,
+    },
+  };
+}
+
+// Deterministic, order-independent content hash over real user financial records.
+// Ignores volatile envelope metadata (savedAt, deviceId), demo records, and local-only secrets (PIN/hiddenNotes/keys).
+export function computeCanonicalContentHash(state: AppDataState): string {
+  const { cleanState } = getNormalizedRealState(state);
+  const byId = <T extends { id: string }>(arr: T[]) =>
+    [...arr].sort((a, b) => a.id.localeCompare(b.id));
+
+  const normWalletId = (id?: string) => {
+    if (!id) return '';
+    return getCanonicalWalletKey({ id, name: id }) || id;
+  };
+
+  const canonical = {
+    wallets: byId(cleanState.wallets).map((w) => ({
+      id: getCanonicalWalletKey(w) || w.id,
+      opening: isWalletDemoOpening(w) ? 0 : Math.round(Number(w.openingBalance) || 0),
+    })),
+    txs: byId(cleanState.transactions).map((t) => ({
+      id: t.id,
+      type: t.type,
+      amount: Math.round(Number(t.amount) || 0),
+      walletId: normWalletId(t.walletId),
+      toWalletId: normWalletId(t.toWalletId),
+      date: t.date,
+      time: t.time || '',
+      note: t.note || '',
+      cat: t.categoryId || '',
+    })),
+    debts: byId(cleanState.debts).map((d) => ({
+      id: d.id,
+      type: d.type,
+      person: d.person,
+      amount: Math.round(Number(d.amount) || 0),
+      paidAmount: Math.round(Number(d.paidAmount) || 0),
+      dueDate: d.dueDate,
+      settled: Boolean(d.settled),
+    })),
+    recurring: byId(cleanState.recurringRules).map((r) => ({
+      id: r.id,
+      title: r.title,
+      type: r.type,
+      amount: Math.round(Number(r.amount) || 0),
+      walletId: normWalletId(r.walletId),
+      toWalletId: normWalletId(r.toWalletId),
+      frequency: r.frequency,
+      nextDueDate: r.nextDueDate,
+      active: Boolean(r.active),
+    })),
+    budgets: byId(cleanState.budgets).map((b) => ({
+      id: b.id,
+      categoryId: b.categoryId,
+      monthlyLimit: Math.round(Number(b.monthlyLimit) || 0),
+      carryOverEnabled: Boolean(b.carryOverEnabled),
+    })),
+    goals: byId(cleanState.savingsGoals).map((g) => ({
+      id: g.id,
+      name: g.name,
+      targetAmount: Math.round(Number(g.targetAmount) || 0),
+      savedAmount: Math.round(Number(g.savedAmount) || 0),
+      deadline: g.deadline,
+    })),
+    tags: byId(cleanState.tags).map((t) => ({
+      id: t.id,
+      name: t.name,
+    })),
+  };
+
+  return computeDataHash(canonical);
+}
+
+export function getLatestModifiedIso(state: AppDataState): string | null {
+  let maxMs = 0;
+  const consider = (iso?: string) => {
+    if (!iso) return;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms) && ms > maxMs) maxMs = ms;
+  };
+  const { cleanState } = getNormalizedRealState(state);
+  for (const t of cleanState.transactions) consider(t.updatedAt || t.createdAt);
+  for (const d of cleanState.debts) consider(d.updatedAt || d.createdAt);
+  for (const r of cleanState.recurringRules) consider(r.createdAt);
+  for (const b of cleanState.budgets) consider(b.updatedAt);
+  for (const g of cleanState.savingsGoals) consider(g.updatedAt || g.createdAt);
+  if (maxMs > 0) return new Date(maxMs).toISOString();
+  return cleanState.settings.lastSyncedAt || null;
+}
+
+export function buildSyncSidePreview(
+  state: AppDataState,
+  lastModified: string | null,
+  extra?: { addedFromCloudCount?: number; duplicateSkippedCount?: number }
+): SyncSidePreview {
+  const { cleanState } = getNormalizedRealState(state);
+  const walletBalanceMap = computeWalletBalances(cleanState.wallets, cleanState.transactions);
+  const totalBalance = computeTotalWalletBalance(walletBalanceMap);
+  return {
+    txCount: cleanState.transactions.length,
+    debtCount: cleanState.debts.length,
+    recurringCount: cleanState.recurringRules.length,
+    budgetCount: cleanState.budgets.length,
+    goalCount: cleanState.savingsGoals.length,
+    totalBalance,
+    walletBalances: cleanState.wallets.map((w) => ({
+      id: w.id,
+      name: w.name,
+      balance: walletBalanceMap[w.id] ?? 0,
+    })),
+    lastModified,
+    ...(extra?.addedFromCloudCount !== undefined ? { addedFromCloudCount: extra.addedFromCloudCount } : {}),
+    ...(extra?.duplicateSkippedCount !== undefined ? { duplicateSkippedCount: extra.duplicateSkippedCount } : {}),
+  };
+}
+
+function mergeSafeProfileSettings(
+  baseSettings: AppDataState['settings'],
+  remoteRaw: Record<string, unknown>
+): AppDataState['settings'] {
+  const remProfile =
+    remoteRaw.profile && typeof remoteRaw.profile === 'object' && !Array.isArray(remoteRaw.profile)
+      ? (remoteRaw.profile as Record<string, unknown>)
+      : null;
+  if (!remProfile) return baseSettings;
+  const nextSettings = { ...baseSettings };
+  if (typeof remProfile.name === 'string' && remProfile.name.trim()) {
+    nextSettings.profileName = remProfile.name.trim();
+  }
+  if (
+    remProfile.avatarType === 'icon' ||
+    remProfile.avatarType === 'animated' ||
+    remProfile.avatarType === 'photo'
+  ) {
+    nextSettings.avatarType = remProfile.avatarType;
+  }
+  if (typeof remProfile.avatarIcon === 'string' && remProfile.avatarIcon) {
+    nextSettings.avatarIcon = remProfile.avatarIcon;
+  }
+  if (
+    remProfile.avatarAnimatedId === 'coin' ||
+    remProfile.avatarAnimatedId === 'wallet' ||
+    remProfile.avatarAnimatedId === 'star' ||
+    remProfile.avatarAnimatedId === 'wave'
+  ) {
+    nextSettings.avatarAnimatedId = remProfile.avatarAnimatedId;
+  }
+  if (typeof remProfile.avatarColor === 'string' && remProfile.avatarColor) {
+    nextSettings.avatarColor = remProfile.avatarColor;
+  }
+  if (
+    typeof remProfile.avatarPhotoDataUrl === 'string' &&
+    remProfile.avatarPhotoDataUrl.startsWith('data:image/') &&
+    remProfile.avatarPhotoDataUrl.length <= 40000
+  ) {
+    nextSettings.avatarPhotoDataUrl = remProfile.avatarPhotoDataUrl;
+  }
+  if (isValidThemeId(remProfile.themeId)) {
+    nextSettings.themeId = remProfile.themeId;
+  }
+  return nextSettings;
+}
+
+// Replaces local finance records with normalized cloud finance_web_v1 data while ALWAYS preserving
+// local-only secrets (PIN, hiddenNotes, language, oversight, history) and canonical 4 default wallets.
+export function buildCloudReplacedState(
+  local: AppDataState,
+  remoteRaw: Record<string, unknown>
+): { nextState: AppDataState; warnings: string[]; demoStrippedCount: number } {
+  const { cleanState: localReal, demoStrippedCount } = getNormalizedRealState(local);
+  const remote = fromFinanceWebV1Data(remoteRaw, localReal);
+
+  // Remap remote wallet IDs & references to canonical 4 default wallet IDs
+  const remoteWalletIdMap = new Map<string, string>();
+  const normalizedRemoteWallets: Wallet[] = [];
+  const seenCanon = new Set<string>();
+  for (const rw of remote.wallets) {
+    const canon = getCanonicalWalletKey(rw);
+    if (canon) {
+      if (rw.id !== canon) remoteWalletIdMap.set(rw.id, canon);
+      if (seenCanon.has(canon)) {
+        const idx = normalizedRemoteWallets.findIndex((x) => x.id === canon);
+        if (idx >= 0) {
+          const prevW = normalizedRemoteWallets[idx];
+          const addBal = isWalletDemoOpening(rw) ? 0 : Number(rw.openingBalance) || 0;
+          const baseBal = isWalletDemoOpening(prevW) ? 0 : Number(prevW.openingBalance) || 0;
+          normalizedRemoteWallets[idx] = {
+            ...prevW,
+            openingBalance: baseBal + addBal,
+            demoOpeningApplied: baseBal + addBal === 0 ? prevW.demoOpeningApplied : false,
+          };
+        }
+        continue;
+      }
+      seenCanon.add(canon);
+      normalizedRemoteWallets.push({ ...rw, id: canon, isDefault: true });
+    } else {
+      normalizedRemoteWallets.push(rw);
+    }
+  }
+  // Ensure all 4 canonical default wallets exist (missing ones default to 0 opening balance)
+  for (const defW of EMPTY_DEFAULT_WALLETS) {
+    if (!seenCanon.has(defW.id)) {
+      normalizedRemoteWallets.push({ ...defW, openingBalance: 0, demoOpeningApplied: false });
+    }
+  }
+
+  const mapRef = (id?: string): string | undefined => {
+    if (!id) return id;
+    if (remoteWalletIdMap.has(id)) return remoteWalletIdMap.get(id);
+    return getCanonicalWalletKey({ id, name: id }) || id;
+  };
+
+  const remoteTxs: Transaction[] = remote.transactions.map((t) => ({
+    ...t,
+    walletId: mapRef(t.walletId) || t.walletId,
+    toWalletId: t.toWalletId ? mapRef(t.toWalletId) : undefined,
+  }));
+  const remoteDebts: Debt[] = remote.debts.map((d) => ({
+    ...d,
+    walletId: d.walletId ? mapRef(d.walletId) : undefined,
+    payments: (d.payments || []).map((p) => ({
+      ...p,
+      walletId: p.walletId ? mapRef(p.walletId) : undefined,
+    })),
+  }));
+  const remoteRecurring: RecurringRule[] = remote.recurringRules.map((r) => ({
+    ...r,
+    walletId: mapRef(r.walletId) || r.walletId,
+    toWalletId: r.toWalletId ? mapRef(r.toWalletId) : undefined,
+  }));
+  const remoteGoals = remote.savingsGoals.map((g) => ({
+    ...g,
+    walletId: g.walletId ? mapRef(g.walletId) : undefined,
+    contributions: (g.contributions || []).map((c) => ({
+      ...c,
+      walletId: mapRef(c.walletId) || c.walletId,
+    })),
+  }));
+
+  const finalCanon = dedupeCanonicalWallets({
+    wallets: normalizedRemoteWallets,
+    transactions: remoteTxs,
+    recurringRules: remoteRecurring,
+    debts: remoteDebts,
+    savingsGoals: remoteGoals,
+  });
+
+  // Preserve default/local categories if cloud doesn't provide them; otherwise combine safely keeping cloud ids
+  const categories =
+    remote.categories.length > 0 ? remote.categories : localReal.categories;
+
+  return {
+    nextState: {
+      ...localReal,
+      wallets: finalCanon.wallets,
+      transactions: finalCanon.transactions,
+      debts: finalCanon.debts,
+      recurringRules: finalCanon.recurringRules,
+      categories,
+      tags: remote.tags,
+      budgets: remote.budgets,
+      savingsGoals: finalCanon.savingsGoals,
+      settings: mergeSafeProfileSettings(localReal.settings, remoteRaw),
+    },
+    warnings: remote.warnings,
+    demoStrippedCount,
+  };
+}
+
+// Explicit user-chosen Merge: combines both local & cloud, skips duplicate IDs,
+// and resolves any same-ID difference deterministically (newer updatedAt wins, else local).
+export function buildMergedResolutionState(
+  local: AppDataState,
+  remoteRaw: Record<string, unknown>
+): {
+  nextState: AppDataState;
+  addedFromCloudCount: number;
+  duplicateSkippedCount: number;
+  demoStrippedCount: number;
+  walletMergedCount: number;
+  warnings: string[];
+} {
+  const { cleanState: localReal, demoStrippedCount: initialDemoStripped } = getNormalizedRealState(local);
+  const remoteCountTxIds = new Set(
+    (Array.isArray(remoteRaw.txs)
+      ? remoteRaw.txs
+      : Array.isArray(remoteRaw.transactions)
+      ? remoteRaw.transactions
+      : []
+    )
+      .map((x) => (x && typeof x === 'object' ? String((x as Record<string, unknown>).id || '') : ''))
+      .filter(Boolean)
+  );
+  const localTxIds = new Set(localReal.transactions.map((t) => t.id));
+  let duplicateSkippedCount = 0;
+  for (const id of remoteCountTxIds) {
+    if (localTxIds.has(id)) duplicateSkippedCount++;
+  }
+
+  const merged = mergeCollectionsSafe(localReal, remoteRaw);
+
+  // If mergeCollectionsSafe reported item-level timestamp-tie conflicts, keep local deterministically
+  // (since user explicitly chose whole-copy Merge: combine both, duplicates skipped by id).
+  const nextState: AppDataState = {
+    ...localReal,
+    ...merged.mergedPartial,
+  };
+
+  const addedFromCloudCount = Math.max(0, nextState.transactions.length - localReal.transactions.length);
+
+  return {
+    nextState,
+    addedFromCloudCount,
+    duplicateSkippedCount,
+    demoStrippedCount: initialDemoStripped + merged.demoStrippedCount,
+    walletMergedCount: merged.walletMergedCount,
+    warnings: merged.warnings,
+  };
+}
+
+export type SyncPlanResult =
+  | { kind: 'format_error'; error: string; warnings: string[] }
+  | { kind: 'not_found'; localHasReal: boolean; localRealState: AppDataState; localHash: string; demoStrippedCount: number }
+  | {
+      kind: 'identical';
+      localRealState: AppDataState;
+      localHash: string;
+      cloudHash: string;
+      demoStrippedCount: number;
+      savedAt: string | null;
+      variant: string;
+      warnings: string[];
+    }
+  | {
+      kind: 'noop';
+      demoStrippedCount: number;
+      warnings: string[];
+      savedAt: string | null;
+      variant: string;
+    }
+  | {
+      kind: 'auto_pull';
+      cloudState: AppDataState;
+      pulledCount: number;
+      demoStrippedCount: number;
+      savedAt: string | null;
+      variant: string;
+      warnings: string[];
+      cloudHash: string;
+      reason: 'local_empty' | 'cloud_only_changed';
+    }
+  | {
+      kind: 'auto_push';
+      localRealState: AppDataState;
+      localHash: string;
+      demoStrippedCount: number;
+      variant: string | null;
+      warnings: string[];
+      reason: 'cloud_empty' | 'local_only_changed';
+    }
+  | { kind: 'conflict'; conflict: PendingSyncConflict };
+
+export function evaluateSyncPlan(
+  local: AppDataState,
+  remoteRow: SupabaseSyncRow | null,
+  userId: string,
+  trigger: SyncConflictTrigger
+): SyncPlanResult {
+  const stateHasReal = (s: AppDataState) =>
+    hasRealUserRecords({
+      wallets: s.wallets,
+      transactions: s.transactions as unknown as Array<{ id: string; isDemo?: boolean } & Record<string, unknown>>,
+      debts: s.debts as unknown as Array<{ id: string; isDemo?: boolean } & Record<string, unknown>>,
+      recurringRules: s.recurringRules as unknown as Array<{ id: string; isDemo?: boolean } & Record<string, unknown>>,
+      budgets: s.budgets as unknown as Array<{ id: string; isDemo?: boolean } & Record<string, unknown>>,
+      savingsGoals: s.savingsGoals as unknown as Array<{ id: string; isDemo?: boolean } & Record<string, unknown>>,
+    });
+
+  const { cleanState: localRealState, demoStrippedCount } = getNormalizedRealState(local);
+  const localHasReal = stateHasReal(localRealState);
+  const localHash = computeCanonicalContentHash(localRealState);
+
+  const extracted = extractFinanceWebV1Payload(remoteRow);
+  if (extracted.status === 'not_found') {
+    return {
+      kind: 'not_found',
+      localHasReal,
+      localRealState,
+      localHash,
+      demoStrippedCount,
+    };
+  }
+  if (extracted.status === 'format_error') {
+    return {
+      kind: 'format_error',
+      error: extracted.error,
+      warnings: extracted.warnings,
+    };
+  }
+
+  const cloudBuilt = buildCloudReplacedState(localRealState, extracted.payload);
+  const cloudState = cloudBuilt.nextState;
+  const cloudHasReal = stateHasReal(cloudState);
+  const cloudHash = computeCanonicalContentHash(cloudState);
+  const allWarnings = [...extracted.warnings, ...cloudBuilt.warnings].slice(0, 20);
+  const cloudLastModified = extracted.savedAt || remoteRow?.updated_at || getLatestModifiedIso(cloudState);
+
+  // 1. Both empty (or demo-only)
+  if (!localHasReal && !cloudHasReal) {
+    return {
+      kind: 'noop',
+      demoStrippedCount,
+      warnings: allWarnings,
+      savedAt: cloudLastModified,
+      variant: extracted.variant,
+    };
+  }
+
+  // 2. Local empty (or demo-only) & cloud has real records -> auto pull (demo never counts as conflict!)
+  if (!localHasReal && cloudHasReal) {
+    return {
+      kind: 'auto_pull',
+      cloudState,
+      pulledCount:
+        cloudState.transactions.length +
+        cloudState.debts.length +
+        cloudState.recurringRules.length +
+        cloudState.budgets.length +
+        cloudState.savingsGoals.length,
+      demoStrippedCount,
+      savedAt: cloudLastModified,
+      variant: extracted.variant,
+      warnings: allWarnings,
+      cloudHash,
+      reason: 'local_empty',
+    };
+  }
+
+  // 3. Local has real records & cloud is empty -> auto push
+  if (localHasReal && !cloudHasReal) {
+    return {
+      kind: 'auto_push',
+      localRealState,
+      localHash,
+      demoStrippedCount,
+      variant: extracted.variant,
+      warnings: allWarnings,
+      reason: 'cloud_empty',
+    };
+  }
+
+  // 4. Both identical -> no dialog, no redundant write
+  if (localHash === cloudHash) {
+    return {
+      kind: 'identical',
+      localRealState,
+      localHash,
+      cloudHash,
+      demoStrippedCount,
+      savedAt: cloudLastModified,
+      variant: extracted.variant,
+      warnings: allWarnings,
+    };
+  }
+
+  // 5. Check last synced baseline — if only ONE side changed, sync normally without dialog
+  const baseline = loadSyncMeta(userId);
+  if (baseline?.contentHash && trigger !== 'push_conflict') {
+    const localChanged = localHash !== baseline.contentHash;
+    const cloudChanged = cloudHash !== baseline.contentHash;
+    if (!localChanged && cloudChanged) {
+      return {
+        kind: 'auto_pull',
+        cloudState,
+        pulledCount:
+          cloudState.transactions.length +
+          cloudState.debts.length +
+          cloudState.recurringRules.length +
+          cloudState.budgets.length +
+          cloudState.savingsGoals.length,
+        demoStrippedCount,
+        savedAt: cloudLastModified,
+        variant: extracted.variant,
+        warnings: allWarnings,
+        cloudHash,
+        reason: 'cloud_only_changed',
+      };
+    }
+    if (localChanged && !cloudChanged) {
+      return {
+        kind: 'auto_push',
+        localRealState,
+        localHash,
+        demoStrippedCount,
+        variant: extracted.variant,
+        warnings: allWarnings,
+        reason: 'local_only_changed',
+      };
+    }
+  }
+
+  // 6. Real conflict: both sides differ with real user data -> NEVER auto-decide!
+  // Compute full previews for Local, Cloud, and Merge estimate so the user decides.
+  const mergedBuilt = buildMergedResolutionState(localRealState, extracted.payload);
+  const localLastModified = getLatestModifiedIso(localRealState);
+  const mergedLastModified =
+    localLastModified && cloudLastModified
+      ? Date.parse(localLastModified) >= Date.parse(cloudLastModified)
+        ? localLastModified
+        : cloudLastModified
+      : localLastModified || cloudLastModified;
+
+  const conflict: PendingSyncConflict = {
+    id: `sc_${Date.now().toString(36)}`,
+    trigger,
+    detectedAt: new Date().toISOString(),
+    envelopeVariant: extracted.variant,
+    parseWarnings: [...allWarnings, ...mergedBuilt.warnings].slice(0, 20),
+    demoStrippedCount,
+    localHash,
+    cloudHash,
+    local: buildSyncSidePreview(localRealState, localLastModified),
+    cloud: buildSyncSidePreview(cloudState, cloudLastModified),
+    merged: buildSyncSidePreview(mergedBuilt.nextState, mergedLastModified, {
+      addedFromCloudCount: mergedBuilt.addedFromCloudCount,
+      duplicateSkippedCount: mergedBuilt.duplicateSkippedCount,
+    }),
+    remoteRow,
+    remotePayload: extracted.payload,
+  };
+
+  return { kind: 'conflict', conflict };
+}
+

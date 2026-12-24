@@ -1,0 +1,639 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Transaction, TransactionType } from '../types';
+import { useFinance } from '../context/FinanceContext';
+import { BottomSheet, ConfirmDialog, FieldPickerButton } from './UI';
+import { CalculatorSheet } from './CalculatorSheet';
+import { currentTimeStr, formatBurmeseDate, formatKs, safeParseNumber, todayDateStr } from '../utils/format';
+import { checkBudgetOverpay, findDuplicateTransaction, generateClientRequestId } from '../utils/financeHelpers';
+import { DynamicIcon } from '../utils/icons';
+import { MSym } from './MSym';
+import { getText } from '../i18n/translations';
+
+export interface TransactionPreset {
+  type?: TransactionType;
+  amount?: number;
+  walletId?: string;
+  toWalletId?: string;
+  categoryId?: string;
+  date?: string;
+  time?: string;
+  note?: string;
+  tagIds?: string[];
+}
+
+export const TransactionFormSheet: React.FC<{
+  open: boolean;
+  onClose: () => void;
+  editingTx?: Transaction | null;
+  preset?: TransactionPreset | null;
+  onOpenReceiptScan?: () => void;
+}> = ({ open, onClose, editingTx, preset, onOpenReceiptScan }) => {
+  const { data, lang, walletBalances, budgetUsages, saveTransaction, deleteTransaction, saveTag } = useFinance();
+
+  const fmtMoney = (n: number) =>
+    lang === 'en' ? `${n < 0 ? '-' : ''}${Math.abs(Math.round(n)).toLocaleString('en-US')} Ks` : formatKs(n);
+
+  const [type, setType] = useState<TransactionType>('expense');
+  const [amountRaw, setAmountRaw] = useState('');
+  const [walletId, setWalletId] = useState('');
+  const [toWalletId, setToWalletId] = useState('');
+  const [categoryId, setCategoryId] = useState('');
+  const [date, setDate] = useState(todayDateStr());
+  const [time, setTime] = useState(currentTimeStr());
+  const [note, setNote] = useState('');
+  const [tagIds, setTagIds] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [calcOpen, setCalcOpen] = useState(false);
+  const [warningDialog, setWarningDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    pending: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string };
+  } | null>(null);
+  const clientRequestIdRef = useRef<string>('');
+  const savingRef = useRef(false);
+
+  // Hidden-until-tapped chooser sheets
+  const [pickerOpen, setPickerOpen] = useState<null | 'type' | 'wallet' | 'toWallet' | 'category' | 'date' | 'tags'>(null);
+  const [newTagName, setNewTagName] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setPickerOpen(null);
+    setCalcOpen(false);
+    setWarningDialog(null);
+    savingRef.current = false;
+    clientRequestIdRef.current = generateClientRequestId('txreq');
+    if (editingTx) {
+      setType(editingTx.type);
+      setAmountRaw(String(editingTx.amount));
+      setWalletId(editingTx.walletId);
+      setToWalletId(editingTx.toWalletId || '');
+      setCategoryId(editingTx.categoryId || '');
+      setDate(editingTx.date);
+      setTime(editingTx.time || currentTimeStr());
+      setNote(editingTx.note || '');
+      setTagIds(editingTx.tagIds || []);
+    } else {
+      const nextType = preset?.type || 'expense';
+      setType(nextType);
+      setAmountRaw(preset?.amount && preset.amount > 0 ? String(Math.round(preset.amount)) : '');
+      const defaultW = preset?.walletId || data.wallets[0]?.id || '';
+      setWalletId(defaultW);
+      const otherW = preset?.toWalletId || data.wallets.find((w) => w.id !== defaultW)?.id || '';
+      setToWalletId(otherW);
+      const catPool = data.categories.filter((c) => c.type === (nextType === 'income' ? 'income' : 'expense'));
+      setCategoryId(preset?.categoryId || catPool[0]?.id || '');
+      setDate(preset?.date || todayDateStr());
+      setTime(preset?.time || currentTimeStr());
+      setNote(preset?.note || '');
+      setTagIds(preset?.tagIds || []);
+    }
+  }, [open, editingTx, preset, data.wallets, data.categories]);
+
+  const selectedWallet = data.wallets.find((w) => w.id === walletId);
+  const selectedToWallet = data.wallets.find((w) => w.id === toWalletId);
+  const selectedCategory = data.categories.find((c) => c.id === categoryId);
+  const filteredCategories = useMemo(
+    () => data.categories.filter((c) => c.type === (type === 'income' ? 'income' : 'expense')),
+    [data.categories, type]
+  );
+
+  const selectedTagNames = tagIds
+    .map((id) => data.tags.find((t) => t.id === id)?.name)
+    .filter((n): n is string => Boolean(n));
+
+  const typeLabel =
+    type === 'income' ? getText(lang, 'income') : type === 'expense' ? getText(lang, 'expense') : getText(lang, 'transfer');
+  const typeColor = type === 'income' ? '#34D399' : type === 'expense' ? '#FB7185' : '#22D3EE';
+
+  const commitSave = (payload: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    saveTransaction(payload);
+    setWarningDialog(null);
+    onClose();
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingRef.current) return;
+    const amount = safeParseNumber(amountRaw);
+    if (amount <= 0) {
+      setError(lang === 'en' ? 'Amount must be greater than 0.' : 'ပမာဏသည် ၀ ထက် ကြီးရပါမည်။');
+      return;
+    }
+    if (!walletId) {
+      setError(lang === 'en' ? 'Please select a wallet.' : 'ပိုက်ဆံအိတ် ရွေးချယ်ပေးပါ။');
+      return;
+    }
+    if (type === 'transfer') {
+      if (!toWalletId || toWalletId === walletId) {
+        setError(lang === 'en' ? 'Please choose two different wallets.' : 'လွှဲပြောင်းမည့် ပိုက်ဆံအိတ် မတူညီအောင် ရွေးချယ်ပါ။');
+        return;
+      }
+    } else if (!categoryId) {
+      setError(lang === 'en' ? 'Please select a category.' : 'အမျိုးအစား ရွေးချယ်ပေးပါ။');
+      return;
+    }
+
+    const payload: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string } = {
+      id: editingTx?.id,
+      type,
+      amount,
+      walletId,
+      toWalletId: type === 'transfer' ? toWalletId : undefined,
+      categoryId: type !== 'transfer' ? categoryId : undefined,
+      date: date || todayDateStr(),
+      time: time || currentTimeStr(),
+      note: note.trim(),
+      tagIds,
+      clientRequestId: editingTx?.id ? undefined : clientRequestIdRef.current || generateClientRequestId('txreq'),
+    };
+
+    const warnings: string[] = [];
+    const dup = findDuplicateTransaction(
+      data.transactions,
+      {
+        type: payload.type,
+        amount: payload.amount,
+        walletId: payload.walletId,
+        toWalletId: payload.toWalletId,
+        categoryId: payload.categoryId,
+        date: payload.date,
+        note: payload.note,
+      },
+      editingTx?.id
+    );
+    if (dup) {
+      warnings.push(
+        lang === 'en'
+          ? `A similar ${type} (${fmtMoney(dup.amount)}) already exists on ${dup.date}.`
+          : `${dup.date} တွင် တူညီသော ${typeLabel} (${fmtMoney(dup.amount)}) ရှိပြီးသား ဖြစ်နေပါသည်။`
+      );
+    }
+
+    if (payload.type === 'expense' && payload.categoryId) {
+      const prevSameCat =
+        editingTx && editingTx.type === 'expense' && editingTx.categoryId === payload.categoryId
+          ? editingTx.amount
+          : 0;
+      const budgetCheck = checkBudgetOverpay(
+        budgetUsages,
+        payload.categoryId,
+        payload.amount,
+        prevSameCat
+      );
+      if (budgetCheck.willOverspend) {
+        const catName = selectedCategory?.name || '';
+        warnings.push(
+          lang === 'en'
+            ? `This exceeds your ${catName} budget by ${fmtMoney(budgetCheck.overBy)}.`
+            : `ဤအသုံးစရိတ်သည် ${catName} ဘတ်ဂျက်ထက် ${fmtMoney(budgetCheck.overBy)} ကျော်လွန်သွားပါမည်။`
+        );
+      }
+    }
+
+    if (warnings.length > 0) {
+      setWarningDialog({
+        title: dup ? getText(lang, 'dupWarningTitle') : getText(lang, 'overpayWarningTitle'),
+        message: warnings.join('\n\n'),
+        confirmLabel: getText(lang, 'saveAnyway'),
+        pending: payload,
+      });
+      return;
+    }
+
+    commitSave(payload);
+  };
+
+  const handleQuickAddTag = () => {
+    const trimmed = newTagName.trim();
+    if (!trimmed) return;
+    const existing = data.tags.find((t) => t.name.toLowerCase() === trimmed.toLowerCase());
+    if (existing) {
+      if (!tagIds.includes(existing.id)) setTagIds((prev) => [...prev, existing.id]);
+    } else {
+      const created = saveTag({ name: trimmed, color: '#22D3EE' });
+      setTagIds((prev) => [...prev, created.id]);
+    }
+    setNewTagName('');
+  };
+
+  return (
+    <>
+      <BottomSheet
+        open={open}
+        onClose={onClose}
+        title={
+          editingTx
+            ? lang === 'en' ? 'Edit Transaction' : 'မှတ်တမ်း ပြင်ဆင်ရန်'
+            : lang === 'en' ? 'New Transaction' : 'မှတ်တမ်းအသစ် ထည့်ရန်'
+        }
+      >
+        <form onSubmit={handleSubmit} className="space-y-3.5">
+          {!editingTx && onOpenReceiptScan && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenReceiptScan();
+              }}
+              className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-2xl bg-cyan-400/10 border border-cyan-400/25 text-cyan-300 text-xs font-semibold hover:bg-cyan-400/15 transition-colors"
+            >
+              <MSym name="document_scanner" size={18} />
+              {lang === 'en' ? 'Scan receipt image to fill' : 'ပြေစာဓာတ်ပုံ စကန်ဖတ်ပြီး ထည့်မည်'}
+            </button>
+          )}
+
+          {/* Amount input with tap-to-open Calculator keypad */}
+          <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-3 focus-within:border-cyan-400/60 transition-colors">
+            <label className="block text-[11px] text-[#9BB0C9] mb-1">
+              {lang === 'en' ? 'Amount (Ks) *' : 'ပမာဏ (ကျပ်) *'}
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                inputMode="decimal"
+                min="1"
+                step="any"
+                value={amountRaw}
+                onChange={(e) => {
+                  setAmountRaw(e.target.value);
+                  setError(null);
+                }}
+                placeholder="0"
+                className="flex-1 min-w-0 bg-transparent text-2xl font-bold text-[#E8EFF8] tabular-nums focus:outline-none placeholder:text-slate-600"
+              />
+              <button
+                type="button"
+                onClick={() => setCalcOpen(true)}
+                aria-label={getText(lang, 'calculatorTitle')}
+                className="h-10 w-10 rounded-xl bg-cyan-400/15 border border-cyan-400/30 text-cyan-300 flex items-center justify-center hover:bg-cyan-400/25 shrink-0"
+              >
+                <MSym name="calculate" size={20} />
+              </button>
+            </div>
+          </div>
+
+          {/* All pickers hidden until tapped */}
+          <FieldPickerButton
+            label={lang === 'en' ? 'Type' : 'အမျိုးအစားပုံစံ'}
+            valueText={typeLabel}
+            accentColor={typeColor}
+            icon={<MSym name={type === 'income' ? 'south_west' : type === 'expense' ? 'north_east' : 'swap_horiz'} size={20} />}
+            onClick={() => setPickerOpen('type')}
+          />
+
+          <FieldPickerButton
+            label={
+              type === 'transfer'
+                ? lang === 'en' ? 'From Wallet *' : 'လွှဲထုတ်မည့် ပိုက်ဆံအိတ် *'
+                : lang === 'en' ? 'Wallet *' : 'ပိုက်ဆံအိတ် *'
+            }
+            valueText={selectedWallet ? `${selectedWallet.name} (${fmtMoney(walletBalances[selectedWallet.id] ?? 0)})` : ''}
+            accentColor={selectedWallet?.color}
+            icon={<DynamicIcon name={selectedWallet?.icon || 'wallet'} size={20} />}
+            onClick={() => setPickerOpen('wallet')}
+          />
+
+          {type === 'transfer' ? (
+            <FieldPickerButton
+              label={lang === 'en' ? 'To Wallet *' : 'လက်ခံမည့် ပိုက်ဆံအိတ် *'}
+              valueText={selectedToWallet ? `${selectedToWallet.name} (${fmtMoney(walletBalances[selectedToWallet.id] ?? 0)})` : ''}
+              accentColor={selectedToWallet?.color}
+              icon={<DynamicIcon name={selectedToWallet?.icon || 'wallet'} size={20} />}
+              onClick={() => setPickerOpen('toWallet')}
+            />
+          ) : (
+            <FieldPickerButton
+              label={lang === 'en' ? 'Category *' : 'အသုံးစရိတ် / ဝင်ငွေ အမျိုးအစား *'}
+              valueText={selectedCategory?.name || ''}
+              accentColor={selectedCategory?.color}
+              icon={<DynamicIcon name={selectedCategory?.icon || 'layers'} size={20} />}
+              onClick={() => setPickerOpen('category')}
+            />
+          )}
+
+          <FieldPickerButton
+            label={lang === 'en' ? 'Date & Time *' : 'ရက်စွဲနှင့် အချိန် *'}
+            valueText={`${lang === 'en' ? date : formatBurmeseDate(date)} · ${time}`}
+            icon={<MSym name="calendar_today" size={19} className="text-cyan-300" />}
+            onClick={() => setPickerOpen('date')}
+          />
+
+          <FieldPickerButton
+            label={lang === 'en' ? 'Tags (Optional)' : 'Tag များ (ရွေးချယ်နိုင်သည်)'}
+            valueText={selectedTagNames.join(', ')}
+            placeholder={lang === 'en' ? 'Tap to select tags' : 'Tag ရွေးချယ်ရန် နှိပ်ပါ'}
+            icon={<MSym name="label" size={19} className="text-slate-300" />}
+            onClick={() => setPickerOpen('tags')}
+          />
+
+          {/* Note input */}
+          <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-3 focus-within:border-cyan-400/60 transition-colors">
+            <label className="block text-[11px] text-[#9BB0C9] mb-1">
+              {lang === 'en' ? 'Note' : 'မှတ်ချက်'}
+            </label>
+            <input
+              type="text"
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder={lang === 'en' ? 'e.g., Lunch, Taxi...' : 'ဥပမာ - နေ့လည်စာ၊ ကားခ...'}
+              maxLength={160}
+              className="w-full bg-transparent text-sm text-[#E8EFF8] focus:outline-none placeholder:text-slate-600"
+            />
+          </div>
+
+          {error && (
+            <p className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3 py-2">
+              {error}
+            </p>
+          )}
+
+          <div className="flex items-center gap-2.5 pt-2">
+            {editingTx && (
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                aria-label={getText(lang, 'delete')}
+                className="min-h-[48px] min-w-[48px] flex items-center justify-center rounded-2xl bg-rose-500/15 text-rose-300 hover:bg-rose-500/25 transition-colors shrink-0"
+              >
+                <MSym name="delete" size={20} />
+              </button>
+            )}
+            <button
+              type="submit"
+              className="flex-1 min-h-[48px] rounded-2xl bg-cyan-400 text-[#061220] text-sm font-bold hover:bg-cyan-300 active:scale-[0.99] transition-all"
+            >
+              {getText(lang, 'save')}
+            </button>
+          </div>
+        </form>
+      </BottomSheet>
+
+      {/* Type Picker Sheet */}
+      <BottomSheet open={pickerOpen === 'type'} onClose={() => setPickerOpen(null)} title={lang === 'en' ? 'Select Type' : 'အမျိုးအစားပုံစံ ရွေးပါ'}>
+        <div className="space-y-2">
+          {(
+            [
+              { val: 'expense', title: getText(lang, 'expense'), desc: lang === 'en' ? 'Money out from wallet' : 'ပိုက်ဆံအိတ်မှ ထွက်ငွေ', color: '#FB7185', icon: 'north_east' },
+              { val: 'income', title: getText(lang, 'income'), desc: lang === 'en' ? 'Money into wallet' : 'ပိုက်ဆံအိတ်သို့ ဝင်ငွေ', color: '#34D399', icon: 'south_west' },
+              { val: 'transfer', title: getText(lang, 'transfer'), desc: lang === 'en' ? 'Excluded from income/expense totals' : 'ဝင်ငွေ/အသုံးစရိတ်တွင် မထည့်သွင်းပါ', color: '#22D3EE', icon: 'swap_horiz' },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.val}
+              type="button"
+              onClick={() => {
+                setType(item.val);
+                if (item.val !== 'transfer') {
+                  const pool = data.categories.filter((c) => c.type === item.val);
+                  if (!pool.some((c) => c.id === categoryId)) {
+                    setCategoryId(pool[0]?.id || '');
+                  }
+                }
+                setPickerOpen(null);
+              }}
+              className={`w-full min-h-[60px] flex items-center justify-between gap-3 p-3.5 rounded-2xl border transition-colors text-left ${
+                type === item.val ? 'bg-cyan-400/10 border-cyan-400/40' : 'bg-[#16243D] border-slate-400/12 hover:bg-[#1D2E4D]'
+              }`}
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="h-10 w-10 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${item.color}22`, color: item.color }}>
+                  <MSym name={item.icon} size={20} />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-[#E8EFF8]">{item.title}</div>
+                  <div className="text-xs text-[#9BB0C9]">{item.desc}</div>
+                </div>
+              </div>
+              {type === item.val && <MSym name="check" size={20} className="text-cyan-300 shrink-0" />}
+            </button>
+          ))}
+        </div>
+      </BottomSheet>
+
+      {/* Wallet Picker Sheet */}
+      <BottomSheet
+        open={pickerOpen === 'wallet' || pickerOpen === 'toWallet'}
+        onClose={() => setPickerOpen(null)}
+        title={pickerOpen === 'toWallet' ? (lang === 'en' ? 'Select Destination Wallet' : 'လက်ခံမည့် ပိုက်ဆံအိတ် ရွေးပါ') : (lang === 'en' ? 'Select Wallet' : 'ပိုက်ဆံအိတ် ရွေးပါ')}
+      >
+        <div className="space-y-2">
+          {data.wallets.map((w) => {
+            const isSelected = pickerOpen === 'toWallet' ? toWalletId === w.id : walletId === w.id;
+            return (
+              <button
+                key={w.id}
+                type="button"
+                onClick={() => {
+                  if (pickerOpen === 'toWallet') setToWalletId(w.id);
+                  else setWalletId(w.id);
+                  setPickerOpen(null);
+                }}
+                className={`w-full min-h-[58px] flex items-center justify-between gap-3 p-3.5 rounded-2xl border transition-colors text-left ${
+                  isSelected ? 'bg-cyan-400/10 border-cyan-400/40' : 'bg-[#16243D] border-slate-400/12 hover:bg-[#1D2E4D]'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="h-10 w-10 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${w.color}22`, color: w.color }}>
+                    <DynamicIcon name={w.icon} size={20} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-[#E8EFF8] truncate">{w.name}</div>
+                    <div className="text-xs text-[#9BB0C9] tabular-nums">{fmtMoney(walletBalances[w.id] ?? 0)}</div>
+                  </div>
+                </div>
+                {isSelected && <MSym name="check" size={20} className="text-cyan-300 shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+      </BottomSheet>
+
+      {/* Category Picker Sheet */}
+      <BottomSheet open={pickerOpen === 'category'} onClose={() => setPickerOpen(null)} title={lang === 'en' ? 'Select Category' : 'အမျိုးအစား ရွေးပါ'}>
+        <div className="grid grid-cols-2 gap-2.5">
+          {filteredCategories.map((c) => {
+            const isSelected = categoryId === c.id;
+            return (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => {
+                  setCategoryId(c.id);
+                  setPickerOpen(null);
+                }}
+                className={`min-h-[58px] flex items-center gap-2.5 p-3 rounded-2xl border transition-colors text-left ${
+                  isSelected ? 'bg-cyan-400/12 border-cyan-400/45' : 'bg-[#16243D] border-slate-400/12 hover:bg-[#1D2E4D]'
+                }`}
+              >
+                <div className="h-9 w-9 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${c.color}22`, color: c.color }}>
+                  <DynamicIcon name={c.icon} size={19} />
+                </div>
+                <span className="text-xs font-medium text-[#E8EFF8] leading-snug break-words min-w-0 flex-1">
+                  {c.name}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </BottomSheet>
+
+      {/* Date & Time Picker Sheet */}
+      <BottomSheet open={pickerOpen === 'date'} onClose={() => setPickerOpen(null)} title={lang === 'en' ? 'Select Date & Time' : 'ရက်စွဲနှင့် အချိန် ရွေးပါ'}>
+        <div className="space-y-4">
+          <div className="grid grid-cols-3 gap-2">
+            {[
+              { label: lang === 'en' ? 'Today' : 'ယနေ့', offset: 0 },
+              { label: lang === 'en' ? 'Yesterday' : 'မနေ့က', offset: -1 },
+              { label: lang === 'en' ? '2 days ago' : 'တစ်နေ့က', offset: -2 },
+            ].map((q) => {
+              const d = new Date();
+              d.setDate(d.getDate() + q.offset);
+              const val = d.toISOString().slice(0, 10);
+              return (
+                <button
+                  key={q.label}
+                  type="button"
+                  onClick={() => setDate(val)}
+                  className={`min-h-[40px] rounded-xl text-xs font-medium border transition-colors ${
+                    date === val ? 'bg-cyan-400 text-[#061220] border-cyan-400' : 'bg-[#16243D] text-[#CBD5E1] border-slate-400/15 hover:bg-[#1D2E4D]'
+                  }`}
+                >
+                  {q.label}
+                </button>
+              );
+            })}
+          </div>
+          <div className="space-y-3">
+            <label className="block">
+              <span className="text-xs text-[#9BB0C9] flex items-center gap-1.5 mb-1.5">
+                <MSym name="calendar_today" size={15} /> {lang === 'en' ? 'Date' : 'ရက်စွဲ'}
+              </span>
+              <input
+                type="date"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                className="w-full min-h-[46px] rounded-2xl bg-[#16243D] border border-slate-400/20 px-4 text-sm text-[#E8EFF8] focus:outline-none focus:border-cyan-400"
+              />
+            </label>
+            <label className="block">
+              <span className="text-xs text-[#9BB0C9] flex items-center gap-1.5 mb-1.5">
+                <MSym name="schedule" size={15} /> {lang === 'en' ? 'Time' : 'အချိန်'}
+              </span>
+              <input
+                type="time"
+                value={time}
+                onChange={(e) => setTime(e.target.value)}
+                className="w-full min-h-[46px] rounded-2xl bg-[#16243D] border border-slate-400/20 px-4 text-sm text-[#E8EFF8] focus:outline-none focus:border-cyan-400"
+              />
+            </label>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPickerOpen(null)}
+            className="w-full min-h-[46px] rounded-2xl bg-cyan-400 text-[#061220] text-sm font-semibold hover:bg-cyan-300"
+          >
+            {getText(lang, 'confirm')}
+          </button>
+        </div>
+      </BottomSheet>
+
+      {/* Tags Multi-Select Picker Sheet */}
+      <BottomSheet open={pickerOpen === 'tags'} onClose={() => setPickerOpen(null)} title={lang === 'en' ? 'Select Tags' : 'Tag များ ရွေးပါ'}>
+        <div className="space-y-4">
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={newTagName}
+              onChange={(e) => setNewTagName(e.target.value)}
+              placeholder={lang === 'en' ? 'New tag name...' : 'Tag အသစ်အမည်...'}
+              className="flex-1 min-w-0 min-h-[44px] rounded-2xl bg-[#16243D] border border-slate-400/20 px-3.5 text-sm text-[#E8EFF8] focus:outline-none focus:border-cyan-400"
+            />
+            <button
+              type="button"
+              onClick={handleQuickAddTag}
+              className="min-h-[44px] px-4 rounded-2xl bg-cyan-400/15 text-cyan-300 text-xs font-semibold flex items-center gap-1 hover:bg-cyan-400/25 shrink-0"
+            >
+              <MSym name="add" size={16} /> {getText(lang, 'add')}
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {data.tags.map((tag) => {
+              const active = tagIds.includes(tag.id);
+              return (
+                <button
+                  key={tag.id}
+                  type="button"
+                  onClick={() =>
+                    setTagIds((prev) =>
+                      prev.includes(tag.id) ? prev.filter((id) => id !== tag.id) : [...prev, tag.id]
+                    )
+                  }
+                  className={`min-h-[40px] px-3.5 rounded-2xl text-xs font-medium border flex items-center gap-1.5 transition-colors ${
+                    active ? 'bg-cyan-400/20 text-cyan-200 border-cyan-400/50' : 'bg-[#16243D] text-[#CBD5E1] border-slate-400/15 hover:bg-[#1D2E4D]'
+                  }`}
+                >
+                  {active && <MSym name="check" size={15} />}
+                  {tag.name}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => setPickerOpen(null)}
+            className="w-full min-h-[46px] rounded-2xl bg-cyan-400 text-[#061220] text-sm font-semibold hover:bg-cyan-300"
+          >
+            {getText(lang, 'confirm')}
+          </button>
+        </div>
+      </BottomSheet>
+
+      <ConfirmDialog
+        open={confirmDelete}
+        title={lang === 'en' ? 'Delete Transaction' : 'မှတ်တမ်း ဖျက်ရန်'}
+        message={
+          lang === 'en'
+            ? 'Delete this transaction? You can undo from the snackbar or History.'
+            : 'ဤမှတ်တမ်းကို ဖျက်လိုက်ပါမည်။ ပြန်ဖျက်မည် (Undo) ဖြင့် ပြန်ယူနိုင်ပါသည်။'
+        }
+        onConfirm={() => {
+          if (editingTx) {
+            deleteTransaction(editingTx.id);
+            onClose();
+          }
+        }}
+        onCancel={() => setConfirmDelete(false)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(warningDialog)}
+        title={warningDialog?.title || ''}
+        message={warningDialog?.message || ''}
+        confirmLabel={warningDialog?.confirmLabel || getText(lang, 'confirm')}
+        onConfirm={() => {
+          if (warningDialog) commitSave(warningDialog.pending);
+        }}
+        onCancel={() => setWarningDialog(null)}
+      />
+
+      <CalculatorSheet
+        open={calcOpen}
+        initialValue={amountRaw}
+        currency={lang === 'en' ? 'Ks' : 'ကျပ်'}
+        lang={lang}
+        onApply={(val) => {
+          setAmountRaw(val);
+          setError(null);
+          setCalcOpen(false);
+        }}
+        onClose={() => setCalcOpen(false)}
+      />
+    </>
+  );
+};
