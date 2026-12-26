@@ -21,7 +21,7 @@ export const PeriodSwitcher: React.FC<{ compact?: boolean }> = ({ compact = fals
         aria-label={lang === 'en' ? 'Previous period' : 'ယခင်ကာလ'}
         className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl text-[#CBD5E1] hover:bg-slate-400/10 transition-colors shrink-0"
       >
-        <MSym name="chevron_left" size={20} />
+        <MSym name="chevron_left" size={22} />
       </button>
       <div className="text-center min-w-0">
         <div className={`${compact ? 'text-xs' : 'text-sm'} font-semibold text-[#E8EFF8] truncate`}>
@@ -39,7 +39,7 @@ export const PeriodSwitcher: React.FC<{ compact?: boolean }> = ({ compact = fals
         aria-label={lang === 'en' ? 'Next period' : 'နောက်ကာလ'}
         className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl text-[#CBD5E1] hover:bg-slate-400/10 transition-colors shrink-0"
       >
-        <MSym name="chevron_right" size={20} />
+        <MSym name="chevron_right" size={22} />
       </button>
     </div>
   );
@@ -48,10 +48,11 @@ export const PeriodSwitcher: React.FC<{ compact?: boolean }> = ({ compact = fals
 export const TransactionRow: React.FC<{
   tx: Transaction;
   onClick?: () => void;
+  onDuplicate?: (tx: Transaction) => void;
   selectable?: boolean;
   selected?: boolean;
   onToggleSelect?: () => void;
-}> = ({ tx, onClick, selectable = false, selected = false, onToggleSelect }) => {
+}> = ({ tx, onClick, onDuplicate, selectable = false, selected = false, onToggleSelect }) => {
   const { data, lang } = useFinance();
   const wallet = data.wallets.find((w) => w.id === tx.walletId);
   const toWallet = tx.toWalletId ? data.wallets.find((w) => w.id === tx.toWalletId) : undefined;
@@ -76,46 +77,88 @@ export const TransactionRow: React.FC<{
   if (tx.type !== 'transfer' && wallet?.name) metaParts.push(wallet.name);
   if (tagNames.length > 0) metaParts.push(tagNames.join(', '));
 
+  const sourceBadge = (() => {
+    const wPrefix = wallet?.name ? `${wallet.name} · ` : '';
+    if (tx.source === 'ai_scan' && tx.linkedDebtId) {
+      return lang === 'en' ? `${wPrefix}AI Scan · Debt` : `${wPrefix}AI Scan · အကြွေး`;
+    }
+    if (tx.source === 'ai_scan') return `${wPrefix}AI Scan`;
+    if (tx.source === 'reconcile') return lang === 'en' ? `${wPrefix}Adjusted` : `${wPrefix}လက်ကျန်ညှိ`;
+    if (tx.linkedDebtId) return `${wPrefix}${category?.name || (lang === 'en' ? 'Debt' : 'အကြွေး')}`;
+    return null;
+  })();
+
   const currency = lang === 'en' ? 'Ks' : 'ကျပ်';
 
   return (
-    <button
-      type="button"
-      onClick={selectable && onToggleSelect ? onToggleSelect : onClick}
-      className={`w-full min-h-[64px] flex items-center justify-between gap-3 px-3.5 py-3 rounded-2xl transition-colors text-left ${
+    <div
+      className={`w-full min-h-[64px] flex items-center gap-1 pr-1.5 rounded-2xl transition-colors ${
         selectable && selected
           ? 'bg-cyan-400/12 hover:bg-cyan-400/16'
           : 'hover:bg-[#16243D]/80 active:bg-[#16243D]'
       }`}
     >
-      <div className="flex items-center gap-3 min-w-0 flex-1">
-        {selectable && (
-          <MSym
-            name={selected ? 'check_box' : 'check_box_outline_blank'}
-            size={21}
-            filled={selected}
-            className={selected ? 'text-cyan-300 shrink-0' : 'text-slate-500 shrink-0'}
-          />
-        )}
-        <div
-          className="h-10 w-10 rounded-2xl flex items-center justify-center shrink-0"
-          style={{ backgroundColor: `${color}1F`, color }}
-        >
-          {tx.type === 'transfer' ? <MSym name="swap_horiz" size={20} /> : <DynamicIcon name={category?.icon} size={20} />}
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="text-sm font-medium text-[#E8EFF8] truncate">{tx.note || title}</div>
-          <div className="text-xs text-[#9BB0C9] truncate mt-0.5">
-            {tx.note ? `${title} · ` : ''}
-            {metaParts.join(' · ')}
+      <button
+        type="button"
+        onClick={selectable && onToggleSelect ? onToggleSelect : onClick}
+        className="flex-1 min-w-0 flex items-center justify-between gap-2.5 pl-3.5 pr-1.5 py-3 text-left"
+      >
+        <div className="flex items-center gap-3 min-w-0 flex-1">
+          {selectable && (
+            <MSym
+              name={selected ? 'check_box' : 'check_box_outline_blank'}
+              size={21}
+              filled={selected}
+              className={selected ? 'text-cyan-300 shrink-0' : 'text-slate-500 shrink-0'}
+            />
+          )}
+          <div
+            className="h-10 w-10 rounded-2xl flex items-center justify-center shrink-0"
+            style={{ backgroundColor: `${color}24`, color }}
+          >
+            {tx.type === 'transfer' ? (
+              <MSym name="swap_horiz" size={22} filled />
+            ) : (
+              <DynamicIcon name={category?.icon} size={22} filled />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-sm font-medium text-[#E8EFF8] truncate">{tx.note || title}</div>
+            <div className="text-xs text-[#9BB0C9] truncate mt-0.5">
+              {tx.note ? `${title} · ` : ''}
+              {metaParts.join(' · ')}
+            </div>
+            {sourceBadge && (
+              <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-cyan-200 bg-cyan-400/12 border border-cyan-400/25 rounded-md px-1.5 py-0.5 max-w-full truncate">
+                <MSym name={tx.source === 'ai_scan' ? 'document_scanner' : tx.source === 'reconcile' ? 'tune' : 'payments'} size={11} />
+                <span className="truncate">{sourceBadge}</span>
+              </div>
+            )}
           </div>
         </div>
-      </div>
-      <div className={`text-sm font-semibold tabular-nums whitespace-nowrap shrink-0 ${amountClass}`}>
-        {tx.type === 'income' ? '+' : tx.type === 'expense' ? '-' : ''}
-        {formatKs(tx.amount).replace(' ကျပ်', '')}
-        <span className="text-[11px] font-normal text-[#9BB0C9] ml-1">{currency}</span>
-      </div>
-    </button>
+        <div className={`text-sm font-semibold tabular-nums whitespace-nowrap shrink-0 ${amountClass}`}>
+          {(() => {
+            const absAmt = Math.abs(Math.round(tx.amount) || 0);
+            const prefix = absAmt === 0 ? '' : tx.type === 'income' ? '+' : tx.type === 'expense' ? '-' : '';
+            return `${prefix}${formatKs(absAmt).replace(' ကျပ်', '')}`;
+          })()}
+          <span className="text-[11px] font-normal text-[#9BB0C9] ml-1">{currency}</span>
+        </div>
+      </button>
+      {!selectable && onDuplicate && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onDuplicate(tx);
+          }}
+          aria-label={lang === 'en' ? 'Add again' : 'ထပ်ထည့်ရန်'}
+          title={lang === 'en' ? 'Add again' : 'ထပ်ထည့်ရန်'}
+          className="h-8 w-8 rounded-xl flex items-center justify-center text-[#7E96B5] hover:text-cyan-300 hover:bg-cyan-400/12 active:scale-95 transition-colors shrink-0"
+        >
+          <MSym name="content_copy" size={16} />
+        </button>
+      )}
+    </div>
   );
 };

@@ -22,6 +22,8 @@ import {
   SyncStatus,
   Tag,
   Transaction,
+  TransactionTemplate,
+  EntryMemory,
   Wallet,
 } from '../types';
 import { applyThemeToDocument, normalizeThemeId } from '../utils/themes';
@@ -45,11 +47,12 @@ import {
   DEFAULT_SETTINGS,
   DemoSnapshot,
   EMPTY_DEFAULT_WALLETS,
+  ensureRequiredDefaultCategories,
   mergeDemoIntoState,
   SCHEMA_VERSION,
   stripDemoFromState,
 } from '../data/seedData';
-import { currentTimeStr, generateId, todayDateStr } from '../utils/format';
+import { currentTimeStr, formatKs, formatMoney, generateId, todayDateStr } from '../utils/format';
 import { advanceRecurringDate, getPeriodRange, PeriodRange, shiftPeriodAnchor } from '../utils/period';
 import {
   computeBudgetUsages,
@@ -61,6 +64,13 @@ import {
   hasRecurringOccurrencePosted,
   recurringOccurrenceTxId,
 } from '../utils/accounting';
+import {
+  buildDuplicateDraft,
+  createEmptyEntryMemory,
+  normalizeEntryMemory,
+  normalizeTemplates,
+  recordTransactionMemory,
+} from '../utils/entryHelpers';
 import { hashSecret, verifySecret } from '../utils/crypto';
 import { ImportSummary, JsonImportSummary } from '../utils/importExport';
 import { OversightDecision, OversightRequest, runSecurityOversight } from '../utils/securityOversight';
@@ -171,15 +181,30 @@ interface FinanceContextValue {
   // CRUD Wallets
   saveWallet: (wallet: Omit<Wallet, 'id' | 'createdAt'> & { id?: string }) => void;
   deleteWallet: (id: string) => void;
+  reconcileWalletBalance: (walletId: string, actualBalance: number, note?: string) => void;
 
   // CRUD Transactions
   saveTransaction: (tx: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }) => Transaction;
+  saveTransactionsBulk: (
+    inputs: Array<Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'>>
+  ) => Transaction[];
+  duplicateTransactionToday: (txId: string) => Transaction | null;
   deleteTransaction: (id: string) => void;
   bulkDeleteTransactions: (ids: string[]) => number;
   bulkUpdateTransactions: (
     ids: string[],
     patch: { categoryId?: string; walletId?: string; tagIdAdd?: string; tagIdRemove?: string }
   ) => number;
+
+  // Fast Entry: Templates & Recent Memory
+  templates: TransactionTemplate[];
+  entryMemory: EntryMemory;
+  lastTransaction: Transaction | null;
+  saveTemplate: (
+    tpl: Omit<TransactionTemplate, 'id' | 'sortOrder' | 'createdAt' | 'updatedAt'> & { id?: string; sortOrder?: number }
+  ) => TransactionTemplate;
+  deleteTemplate: (id: string) => void;
+  reorderTemplates: (orderedIds: string[]) => void;
 
   // CRUD Categories
   saveCategory: (cat: Omit<Category, 'id'> & { id?: string }) => void;
@@ -201,7 +226,14 @@ interface FinanceContextValue {
   // CRUD Debts
   saveDebt: (debt: Omit<Debt, 'id' | 'createdAt' | 'updatedAt' | 'paidAmount' | 'payments' | 'settled'> & { id?: string }) => void;
   deleteDebt: (id: string) => void;
-  recordDebtPayment: (debtId: string, amount: number, walletId?: string, note?: string, createTx?: boolean) => void;
+  recordDebtPayment: (
+    debtId: string,
+    amount: number,
+    walletId?: string,
+    note?: string,
+    createTx?: boolean,
+    opts?: { date?: string; time?: string; categoryId?: string; txNo?: string; source?: Transaction['source'] }
+  ) => void;
   settleDebt: (debtId: string) => void;
 
   // CRUD Savings Goals
@@ -331,7 +363,7 @@ function loadAndMigrateState(): AppDataState {
       wallets: canon.wallets,
       categories:
         Array.isArray(parsed.categories) && parsed.categories.length > 0
-          ? parsed.categories
+          ? ensureRequiredDefaultCategories(parsed.categories)
           : DEFAULT_CATEGORIES.map((c) => ({ ...c })),
       tags: Array.isArray(parsed.tags) ? parsed.tags : [],
       transactions: canon.transactions,
@@ -343,6 +375,8 @@ function loadAndMigrateState(): AppDataState {
       history: Array.isArray(parsed.history) ? parsed.history : [],
       syncQueue: Array.isArray(parsed.syncQueue) ? parsed.syncQueue : [],
       oversightLog: Array.isArray(parsed.oversightLog) ? parsed.oversightLog : [],
+      templates: normalizeTemplates(parsed.templates),
+      entryMemory: parsed.entryMemory ? normalizeEntryMemory(parsed.entryMemory) : createEmptyEntryMemory(),
       demoStatus:
         parsed.demoStatus === 'loaded' || parsed.demoStatus === 'cleared' || parsed.demoStatus === 'none'
           ? parsed.demoStatus
@@ -680,12 +714,25 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         data.settings.oversightMode || 'enforce',
         lang,
         isOnline,
-        getActiveNovaKey()
+        getActiveNovaKey(),
+        (pendingEntry) => {
+          setData((prev) => ({
+            ...prev,
+            oversightLog: [pendingEntry, ...(prev.oversightLog || []).filter((e) => e.id !== pendingEntry.id)].slice(0, 150),
+          }));
+        }
       );
-      setData((prev) => ({
-        ...prev,
-        oversightLog: [decision.entry, ...(prev.oversightLog || [])].slice(0, 150),
-      }));
+      setData((prev) => {
+        const list = prev.oversightLog || [];
+        const exists = list.some((e) => e.id === decision.entry.id);
+        const nextLog = exists
+          ? list.map((e) => (e.id === decision.entry.id ? decision.entry : e))
+          : [decision.entry, ...list];
+        return {
+          ...prev,
+          oversightLog: nextLog.slice(0, 150),
+        };
+      });
       return decision;
     },
     [data.settings.oversightMode, lang, isOnline, getActiveNovaKey]
@@ -917,6 +964,63 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [appendHistory, showSnackbar, tr]
   );
 
+  const reconcileWalletBalance = useCallback(
+    (walletId: string, actualBalance: number, note?: string) => {
+      if (!Number.isFinite(actualBalance)) return;
+      const currentBal = walletBalances[walletId] ?? 0;
+      const diff = Math.round(actualBalance - currentBal);
+      if (diff === 0) {
+        showSnackbar(tr('လက်ကျန်ငွေ ကိုက်ညီနေပါပြီ', 'Balance already matches'), 'default');
+        return;
+      }
+      const wallet = data.wallets.find((w) => w.id === walletId);
+      if (!wallet) return;
+      const now = new Date().toISOString();
+      const tx: Transaction = {
+        id: generateId('tx'),
+        type: diff > 0 ? 'income' : 'expense',
+        amount: Math.abs(diff),
+        walletId,
+        categoryId: diff > 0 ? 'c_other_inc' : 'c_other_exp',
+        date: todayDateStr(),
+        time: currentTimeStr(),
+        note: note?.trim() || tr(`လက်ကျန်ညှိနှိုင်းချက် · ${wallet.name}`, `Balance adjustment · ${wallet.name}`),
+        tagIds: [],
+        source: 'reconcile',
+        createdAt: now,
+        updatedAt: now,
+      };
+      let historyId = '';
+      setData((prev) => {
+        const meta = appendHistory(
+          prev,
+          'transaction',
+          tx.id,
+          'create',
+          tr(
+            `လက်ကျန်ညှိ · ${wallet.name} (${diff > 0 ? '+' : '-'}${formatKs(Math.abs(diff))})`,
+            `Adjust · ${wallet.name} (${diff > 0 ? '+' : '-'}${formatMoney(Math.abs(diff), 'en')})`
+          ),
+          null,
+          tx
+        );
+        historyId = meta.historyId;
+        return {
+          ...prev,
+          transactions: [tx, ...prev.transactions],
+          history: meta.history,
+          syncQueue: meta.syncQueue,
+        };
+      });
+      showSnackbar(
+        tr(`${wallet.name} လက်ကျန်ငွေ ညှိနှိုင်းပြီးပါပြီ`, `${wallet.name} balance adjusted`),
+        'success',
+        historyId
+      );
+    },
+    [appendHistory, data.wallets, showSnackbar, tr, walletBalances]
+  );
+
   const saveTransaction = useCallback(
     (input: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }): Transaction => {
       // Idempotency: ignore repeated saves with the same clientRequestId (e.g., double-tap)
@@ -956,7 +1060,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             'transaction',
             result.id,
             'update',
-            `${label} ${result.amount.toLocaleString()} Ks`,
+            `${label} · ${tr(formatKs(result.amount), formatMoney(result.amount, 'en'))}`,
             existing,
             result
           );
@@ -964,6 +1068,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return {
             ...prev,
             transactions: prev.transactions.map((t) => (t.id === result.id ? result : t)),
+            entryMemory: recordTransactionMemory(prev.entryMemory, result, now),
             history: meta.history,
             syncQueue: meta.syncQueue,
           };
@@ -974,7 +1079,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           'transaction',
           result.id,
           'create',
-          `${label} ${result.amount.toLocaleString()} Ks`,
+          `${label} · ${tr(formatKs(result.amount), formatMoney(result.amount, 'en'))}`,
           null,
           result
         );
@@ -982,6 +1087,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return {
           ...prev,
           transactions: [result, ...prev.transactions],
+          entryMemory: recordTransactionMemory(prev.entryMemory, result, now),
           history: meta.history,
           syncQueue: meta.syncQueue,
         };
@@ -989,8 +1095,186 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       showSnackbar(input.id ? tr('မှတ်တမ်း ပြင်ဆင်ပြီးပါပြီ', 'Transaction updated') : tr('မှတ်တမ်း ထည့်သွင်းပြီးပါပြီ', 'Transaction added'), 'success', historyId);
       return result;
     },
+    [appendHistory, showSnackbar, tr, lang]
+  );
+
+  const saveTransactionsBulk = useCallback(
+    (inputs: Array<Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'>>): Transaction[] => {
+      const validInputs = inputs.filter((inp) => {
+        const amt = Number(inp.amount);
+        if (!Number.isFinite(amt) || amt <= 0) return false;
+        if (!inp.walletId) return false;
+        if (inp.type === 'transfer') {
+          return Boolean(inp.toWalletId && inp.toWalletId !== inp.walletId);
+        }
+        return Boolean(inp.categoryId);
+      });
+      if (validInputs.length === 0) return [];
+      const now = new Date().toISOString();
+      const createdList: Transaction[] = [];
+      let historyId = '';
+
+      setData((prev) => {
+        let nextMemory = prev.entryMemory;
+        const fresh: Transaction[] = [];
+        for (const inp of validInputs) {
+          if (inp.clientRequestId && prev.transactions.some((t) => t.clientRequestId === inp.clientRequestId)) {
+            continue;
+          }
+          const tx: Transaction = {
+            ...inp,
+            id: generateId('tx'),
+            amount: Math.round(Number(inp.amount)),
+            note: (inp.note || '').trim(),
+            tagIds: Array.isArray(inp.tagIds) ? inp.tagIds : [],
+            isDemo: false,
+            createdAt: now,
+            updatedAt: now,
+          };
+          fresh.push(tx);
+          createdList.push(tx);
+          nextMemory = recordTransactionMemory(nextMemory, tx, now);
+        }
+        if (fresh.length === 0) return prev;
+        const meta = appendHistory(
+          prev,
+          'transaction',
+          'bulk_tx',
+          'create',
+          tr(
+            `စုပြုံထည့်သွင်း · မှတ်တမ်း ${fresh.length} ခု`,
+            `Bulk added · ${fresh.length} transactions`
+          ),
+          null,
+          fresh
+        );
+        historyId = meta.historyId;
+        return {
+          ...prev,
+          transactions: [...fresh, ...prev.transactions],
+          entryMemory: nextMemory,
+          history: meta.history,
+          syncQueue: meta.syncQueue,
+        };
+      });
+
+      if (createdList.length > 0) {
+        showSnackbar(
+          tr(
+            `မှတ်တမ်း ${createdList.length} ခု စုပြုံထည့်သွင်းပြီးပါပြီ`,
+            `Added ${createdList.length} transactions`
+          ),
+          'success',
+          historyId
+        );
+      }
+      return createdList;
+    },
     [appendHistory, showSnackbar, tr]
   );
+
+  const duplicateTransactionToday = useCallback(
+    (txId: string): Transaction | null => {
+      const source = dataRef.current.transactions.find((t) => t.id === txId);
+      if (!source) return null;
+      const draft = buildDuplicateDraft(source);
+      return saveTransaction({
+        ...draft,
+        clientRequestId: `dup_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      });
+    },
+    [saveTransaction]
+  );
+
+  const saveTemplate = useCallback(
+    (
+      input: Omit<TransactionTemplate, 'id' | 'sortOrder' | 'createdAt' | 'updatedAt'> & {
+        id?: string;
+        sortOrder?: number;
+      }
+    ): TransactionTemplate => {
+      const now = new Date().toISOString();
+      let result: TransactionTemplate = {
+        id: input.id || generateId('tpl'),
+        name: input.name.trim().slice(0, 60),
+        type: input.type,
+        amount: input.amount && input.amount > 0 ? Math.round(input.amount) : undefined,
+        walletId: input.walletId,
+        toWalletId: input.type === 'transfer' ? input.toWalletId : undefined,
+        categoryId: input.type !== 'transfer' ? input.categoryId : undefined,
+        note: input.note?.trim().slice(0, 160),
+        sortOrder: input.sortOrder ?? 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      setData((prev) => {
+        const list = normalizeTemplates(prev.templates);
+        if (input.id) {
+          const existing = list.find((t) => t.id === input.id);
+          if (existing) {
+            result = {
+              ...existing,
+              ...result,
+              id: existing.id,
+              sortOrder: input.sortOrder ?? existing.sortOrder,
+              createdAt: existing.createdAt,
+              updatedAt: now,
+            };
+            return {
+              ...prev,
+              templates: list.map((t) => (t.id === existing.id ? result : t)),
+            };
+          }
+        }
+        const nextSort = list.reduce((m, t) => Math.max(m, t.sortOrder), -1) + 1;
+        result = { ...result, sortOrder: input.sortOrder ?? nextSort };
+        return {
+          ...prev,
+          templates: [...list, result],
+        };
+      });
+      showSnackbar(
+        input.id ? tr('Template ပြင်ဆင်ပြီးပါပြီ', 'Template updated') : tr('Template သိမ်းဆည်းပြီးပါပြီ', 'Template saved'),
+        'success'
+      );
+      return result;
+    },
+    [showSnackbar, tr]
+  );
+
+  const deleteTemplate = useCallback(
+    (id: string) => {
+      setData((prev) => {
+        const list = normalizeTemplates(prev.templates).filter((t) => t.id !== id);
+        return {
+          ...prev,
+          templates: list.map((t, idx) => ({ ...t, sortOrder: idx })),
+        };
+      });
+      showSnackbar(tr('Template ဖျက်ပြီးပါပြီ', 'Template deleted'));
+    },
+    [showSnackbar, tr]
+  );
+
+  const reorderTemplates = useCallback((orderedIds: string[]) => {
+    const now = new Date().toISOString();
+    setData((prev) => {
+      const list = normalizeTemplates(prev.templates);
+      const map = new Map(list.map((t) => [t.id, t]));
+      const next: TransactionTemplate[] = [];
+      for (const id of orderedIds) {
+        const item = map.get(id);
+        if (item) {
+          next.push({ ...item, sortOrder: next.length, updatedAt: now });
+          map.delete(id);
+        }
+      }
+      for (const rest of map.values()) {
+        next.push({ ...rest, sortOrder: next.length, updatedAt: now });
+      }
+      return { ...prev, templates: next };
+    });
+  }, []);
 
   const deleteTransaction = useCallback(
     (id: string) => {
@@ -998,18 +1282,36 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setData((prev) => {
         const existing = prev.transactions.find((t) => t.id === id);
         if (!existing) return prev;
+        // Atomically rollback any linked debt payment when deleting its transaction
+        let nextDebts = prev.debts;
+        if (existing.linkedDebtId) {
+          nextDebts = prev.debts.map((d) => {
+            if (d.id !== existing.linkedDebtId) return d;
+            const remainingPayments = (d.payments || []).filter((p) => p.transactionId !== id);
+            if (remainingPayments.length === (d.payments || []).length) return d;
+            const nextPaid = remainingPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+            return {
+              ...d,
+              paidAmount: nextPaid,
+              settled: nextPaid >= d.amount,
+              payments: remainingPayments,
+              updatedAt: new Date().toISOString(),
+            };
+          });
+        }
         const meta = appendHistory(
           prev,
           'transaction',
           id,
           'delete',
-          `${existing.amount.toLocaleString()} Ks`,
+          tr(`ဖျက်ခဲ့သည် · ${formatKs(existing.amount)}`, `Deleted · ${formatMoney(existing.amount, 'en')}`),
           existing,
           null
         );
         historyId = meta.historyId;
         return {
           ...prev,
+          debts: nextDebts,
           transactions: prev.transactions.filter((t) => t.id !== id),
           history: meta.history,
           syncQueue: meta.syncQueue,
@@ -1030,18 +1332,35 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const affected = prev.transactions.filter((t) => idSet.has(t.id));
         if (affected.length === 0) return prev;
         count = affected.length;
+        const totalDeletedAmt = affected.reduce((s, t) => s + (Number(t.amount) || 0), 0);
+        const nextDebts = prev.debts.map((d) => {
+          const remainingPayments = (d.payments || []).filter((p) => !p.transactionId || !idSet.has(p.transactionId));
+          if (remainingPayments.length === (d.payments || []).length) return d;
+          const nextPaid = remainingPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+          return {
+            ...d,
+            paidAmount: nextPaid,
+            settled: nextPaid >= d.amount,
+            payments: remainingPayments,
+            updatedAt: new Date().toISOString(),
+          };
+        });
         const meta = appendHistory(
           prev,
           'transaction',
           'bulk_tx',
           'delete',
-          tr(`မှတ်တမ်း ${affected.length} ခု စုပြုံဖျက်ပြီး`, `Bulk deleted ${affected.length} transactions`),
+          tr(
+            `ဖျက်ခဲ့သည် · မှတ်တမ်း ${affected.length} ခု (${formatKs(totalDeletedAmt)})`,
+            `Deleted · ${affected.length} transactions (${formatMoney(totalDeletedAmt, 'en')})`
+          ),
           affected,
           null
         );
         historyId = meta.historyId;
         return {
           ...prev,
+          debts: nextDebts,
           transactions: prev.transactions.filter((t) => !idSet.has(t.id)),
           history: meta.history,
           syncQueue: meta.syncQueue,
@@ -1195,7 +1514,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setData((prev) => {
         const existing = prev.tags.find((t) => t.id === id);
         if (!existing) return prev;
-        const meta = appendHistory(prev, 'tag', id, 'delete', `Tag "${existing.name}"`, existing, null);
+        const meta = appendHistory(prev, 'tag', id, 'delete', tr(`ဖျက်ခဲ့သည် · Tag "${existing.name}"`, `Deleted · Tag "${existing.name}"`), existing, null);
         historyId = meta.historyId;
         return {
           ...prev,
@@ -1243,7 +1562,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setData((prev) => {
         const existing = prev.budgets.find((b) => b.id === id);
         if (!existing) return prev;
-        const meta = appendHistory(prev, 'budget', id, 'delete', 'Budget', existing, null);
+        const meta = appendHistory(prev, 'budget', id, 'delete', tr(`ဖျက်ခဲ့သည် · ဘတ်ဂျက် (${formatKs(existing.monthlyLimit)})`, `Deleted · Budget (${formatMoney(existing.monthlyLimit, 'en')})`), existing, null);
         historyId = meta.historyId;
         return { ...prev, budgets: prev.budgets.filter((b) => b.id !== id), history: meta.history, syncQueue: meta.syncQueue };
       });
@@ -1280,7 +1599,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setData((prev) => {
         const existing = prev.recurringRules.find((r) => r.id === id);
         if (!existing) return prev;
-        const meta = appendHistory(prev, 'recurring', id, 'delete', existing.title, existing, null);
+        const meta = appendHistory(prev, 'recurring', id, 'delete', tr(`ဖျက်ခဲ့သည် · ${existing.title} (${formatKs(existing.amount)})`, `Deleted · ${existing.title} (${formatMoney(existing.amount, 'en')})`), existing, null);
         historyId = meta.historyId;
         return { ...prev, recurringRules: prev.recurringRules.filter((r) => r.id !== id), history: meta.history, syncQueue: meta.syncQueue };
       });
@@ -1396,7 +1715,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setData((prev) => {
         const existing = prev.debts.find((d) => d.id === id);
         if (!existing) return prev;
-        const meta = appendHistory(prev, 'debt', id, 'delete', existing.person, existing, null);
+        const meta = appendHistory(prev, 'debt', id, 'delete', tr(`ဖျက်ခဲ့သည် · ${existing.person} (${formatKs(existing.amount)})`, `Deleted · ${existing.person} (${formatMoney(existing.amount, 'en')})`), existing, null);
         historyId = meta.historyId;
         return { ...prev, debts: prev.debts.filter((d) => d.id !== id), history: meta.history, syncQueue: meta.syncQueue };
       });
@@ -1406,7 +1725,14 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const recordDebtPayment = useCallback(
-    (debtId: string, amount: number, walletId?: string, note?: string, createTx = true) => {
+    (
+      debtId: string,
+      amount: number,
+      walletId?: string,
+      note?: string,
+      createTx = true,
+      opts?: { date?: string; time?: string; categoryId?: string; txNo?: string; source?: Transaction['source'] }
+    ) => {
       if (amount <= 0) return;
       const sig = `debt:${debtId}:${Math.round(amount)}:${walletId || ''}:${(note || '').trim()}`;
       const nowMs = Date.now();
@@ -1423,6 +1749,9 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const payAmount = Math.min(amount, Math.max(0, existing.amount - existing.paidAmount));
         if (payAmount <= 0) return prev;
 
+        const txDate = opts?.date && /^\d{4}-\d{2}-\d{2}$/.test(opts.date) ? opts.date : todayDateStr();
+        const txTime = opts?.time && /^\d{2}:\d{2}$/.test(opts.time) ? opts.time : currentTimeStr();
+
         let newTx: Transaction | null = null;
         if (createTx && walletId) {
           newTx = {
@@ -1430,12 +1759,14 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             type: existing.type === 'receivable' ? 'income' : 'expense',
             amount: payAmount,
             walletId,
-            categoryId: existing.type === 'receivable' ? 'c_other_inc' : 'c_other_exp',
-            date: todayDateStr(),
-            time: currentTimeStr(),
+            categoryId: opts?.categoryId || (existing.type === 'receivable' ? 'c_debt_recv' : 'c_debt_repay'),
+            date: txDate,
+            time: txTime,
             note: note || `${existing.person} ${existing.type === 'receivable' ? 'received' : 'paid'}`,
             tagIds: [],
             linkedDebtId: debtId,
+            txNo: opts?.txNo || undefined,
+            source: opts?.source || 'debt',
             createdAt: now,
             updatedAt: now,
           };
@@ -1451,7 +1782,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             {
               id: paymentId,
               amount: payAmount,
-              date: todayDateStr(),
+              date: txDate,
               walletId,
               note,
               transactionId: newTx?.id,
@@ -1465,7 +1796,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           'debt',
           debtId,
           'update',
-          `${existing.person} ${payAmount.toLocaleString()} Ks`,
+          `${existing.person} · ${tr(formatKs(payAmount), formatMoney(payAmount, 'en'))}`,
           existing,
           updated
         );
@@ -1524,7 +1855,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setData((prev) => {
         const existing = prev.savingsGoals.find((g) => g.id === id);
         if (!existing) return prev;
-        const meta = appendHistory(prev, 'goal', id, 'delete', existing.name, existing, null);
+        const meta = appendHistory(prev, 'goal', id, 'delete', tr(`ဖျက်ခဲ့သည် · ${existing.name} (${formatKs(existing.targetAmount)})`, `Deleted · ${existing.name} (${formatMoney(existing.targetAmount, 'en')})`), existing, null);
         historyId = meta.historyId;
         return { ...prev, savingsGoals: prev.savingsGoals.filter((g) => g.id !== id), history: meta.history, syncQueue: meta.syncQueue };
       });
@@ -1585,7 +1916,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           'goal',
           goalId,
           'update',
-          `${existing.name} ${actualAmt.toLocaleString()} Ks`,
+          `${existing.name} · ${tr(formatKs(actualAmt), formatMoney(actualAmt, 'en'))}`,
           existing,
           updated
         );
@@ -1815,18 +2146,52 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             next.wallets = restoreList(prev.wallets);
             break;
           case 'transaction':
-            if (entry.entityId === 'bulk_tx' && Array.isArray(entry.before)) {
-              const beforeArr = entry.before as Transaction[];
-              if (entry.action === 'delete') {
-                const existingIds = new Set(prev.transactions.map((t) => t.id));
-                const toRestore = beforeArr.filter((t) => !existingIds.has(t.id));
-                next.transactions = [...toRestore, ...prev.transactions];
-              } else if (entry.action === 'update') {
-                const beforeMap = new Map(beforeArr.map((t) => [t.id, t]));
-                next.transactions = prev.transactions.map((t) => beforeMap.get(t.id) || t);
+            if (entry.entityId === 'bulk_tx') {
+              if (entry.action === 'create' && Array.isArray(entry.after)) {
+                const createdIds = new Set((entry.after as Transaction[]).map((t) => t.id));
+                next.transactions = prev.transactions.filter((t) => !createdIds.has(t.id));
+              } else if (Array.isArray(entry.before)) {
+                const beforeArr = entry.before as Transaction[];
+                if (entry.action === 'delete') {
+                  const existingIds = new Set(prev.transactions.map((t) => t.id));
+                  const toRestore = beforeArr.filter((t) => !existingIds.has(t.id));
+                  next.transactions = [...toRestore, ...prev.transactions];
+                } else if (entry.action === 'update') {
+                  const beforeMap = new Map(beforeArr.map((t) => [t.id, t]));
+                  next.transactions = prev.transactions.map((t) => beforeMap.get(t.id) || t);
+                }
               }
             } else {
               next.transactions = restoreList(prev.transactions);
+              // Atomically re-sync linked debt payment when undoing a transaction delete or create
+              if (entry.action === 'delete' && entry.before) {
+                const restoredTx = entry.before as Transaction;
+                if (restoredTx.linkedDebtId) {
+                  next.debts = prev.debts.map((d) => {
+                    if (d.id !== restoredTx.linkedDebtId) return d;
+                    if ((d.payments || []).some((p) => p.transactionId === restoredTx.id)) return d;
+                    const nextPayments = [
+                      ...(d.payments || []),
+                      {
+                        id: generateId('dp'),
+                        amount: restoredTx.amount,
+                        date: restoredTx.date,
+                        walletId: restoredTx.walletId,
+                        note: restoredTx.note,
+                        transactionId: restoredTx.id,
+                      },
+                    ];
+                    const nextPaid = nextPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+                    return {
+                      ...d,
+                      paidAmount: nextPaid,
+                      settled: nextPaid >= d.amount,
+                      payments: nextPayments,
+                      updatedAt: new Date().toISOString(),
+                    };
+                  });
+                }
+              }
             }
             break;
           case 'category':
@@ -1931,10 +2296,27 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const loadDemoData = useCallback(() => {
     let addedCount = 0;
+    let alreadyLoaded = false;
     setData((prev) => {
-      const { next, addedCount: added } = mergeDemoIntoState(prev);
+      if (countDemoItems(prev).total > 0) {
+        alreadyLoaded = true;
+        return prev;
+      }
+      const { next: merged, addedCount: added } = mergeDemoIntoState(prev);
       addedCount = added;
       if (added === 0) return prev;
+      // Ensure demo default wallets (e.g. ငွေသား, Wave) never end negative after demo load
+      const mergedBalances = computeWalletBalances(merged.wallets, merged.transactions);
+      const safeWallets = merged.wallets.map((w) => {
+        if (!w.demoOpeningApplied) return w;
+        const bal = mergedBalances[w.id] ?? 0;
+        if (bal < 0) {
+          const safeBoost = Math.ceil(Math.abs(bal) / 10_000) * 10_000 + 50_000;
+          return { ...w, openingBalance: w.openingBalance + safeBoost, demoOpeningApplied: true };
+        }
+        return w;
+      });
+      const next: AppDataState = { ...merged, wallets: safeWallets };
       const meta = appendHistory(
         next,
         'settings',
@@ -1954,6 +2336,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       showSnackbar(
         tr(`နမူနာဒေတာ ${addedCount} ခု ထည့်သွင်းပြီးပါပြီ`, `Loaded ${addedCount} demo items`),
         'success'
+      );
+    } else if (alreadyLoaded) {
+      showSnackbar(
+        tr('နမူနာဒေတာများ ရှိပြီးသားဖြစ်ပါသည်', 'Demo data is already loaded')
       );
     } else {
       showSnackbar(
@@ -2230,6 +2616,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
               avatarColor: plan.cloudState.settings.avatarColor ?? prev.settings.avatarColor,
               avatarPhotoDataUrl: plan.cloudState.settings.avatarPhotoDataUrl ?? prev.settings.avatarPhotoDataUrl,
               themeId: plan.cloudState.settings.themeId ?? prev.settings.themeId,
+              appIconId: plan.cloudState.settings.appIconId ?? prev.settings.appIconId,
               lastSyncedAt: syncedTime,
               syncAccountEmail: session.user.email || prev.settings.syncAccountEmail,
             },
@@ -2506,6 +2893,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             avatarColor: plan.cloudState.settings.avatarColor ?? prev.settings.avatarColor,
             avatarPhotoDataUrl: plan.cloudState.settings.avatarPhotoDataUrl ?? prev.settings.avatarPhotoDataUrl,
             themeId: plan.cloudState.settings.themeId ?? prev.settings.themeId,
+            appIconId: plan.cloudState.settings.appIconId ?? prev.settings.appIconId,
             lastSyncedAt: syncedTime,
             syncAccountEmail: authSession.user.email || prev.settings.syncAccountEmail,
           },
@@ -2757,6 +3145,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
               avatarColor: nextState.settings.avatarColor ?? prev.settings.avatarColor,
               avatarPhotoDataUrl: nextState.settings.avatarPhotoDataUrl ?? prev.settings.avatarPhotoDataUrl,
               themeId: nextState.settings.themeId ?? prev.settings.themeId,
+              appIconId: nextState.settings.appIconId ?? prev.settings.appIconId,
               lastSyncedAt: pushRes.savedAt,
               syncAccountEmail: authSession.user.email || prev.settings.syncAccountEmail,
             },
@@ -2914,10 +3303,24 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     dueRecurringRules,
     saveWallet,
     deleteWallet,
+    reconcileWalletBalance,
     saveTransaction,
+    saveTransactionsBulk,
+    duplicateTransactionToday,
     deleteTransaction,
     bulkDeleteTransactions,
     bulkUpdateTransactions,
+    templates: normalizeTemplates(data.templates),
+    entryMemory: data.entryMemory ? normalizeEntryMemory(data.entryMemory) : createEmptyEntryMemory(),
+    lastTransaction:
+      data.transactions.length > 0
+        ? [...data.transactions].sort((a, b) =>
+            `${b.date} ${b.time} ${b.createdAt}`.localeCompare(`${a.date} ${a.time} ${a.createdAt}`)
+          )[0]
+        : null,
+    saveTemplate,
+    deleteTemplate,
+    reorderTemplates,
     saveCategory,
     deleteCategory,
     saveTag,

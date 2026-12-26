@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
-import { ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
+import { ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid, ReferenceLine } from 'recharts';
 import { useFinance } from '../context/FinanceContext';
-import { formatCompactKs, formatMoney, getAmountToneClass, MYANMAR_MONTHS, todayDateStr } from '../utils/format';
+import { formatCompactKs, formatMoney, getAmountToneClass, MYANMAR_MONTHS_SHORT, todayDateStr } from '../utils/format';
 import { getPeriodRange, shiftPeriodAnchor } from '../utils/period';
 import { MSym } from './MSym';
 import { getText } from '../i18n/translations';
@@ -39,8 +39,8 @@ export const ForecastView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         .reduce((sum, tx) => sum + (tx.type === 'income' ? tx.amount : -tx.amount), 0);
       const mIdx = Number(range.startDate.slice(5, 7)) - 1;
       points.push({
-        month: lang === 'en' ? EN_MONTHS_SHORT[mIdx] || range.startDate.slice(5, 7) : MYANMAR_MONTHS[mIdx]?.slice(0, 4) || range.startDate.slice(5, 7),
-        netWorth: Math.round(netWorth - afterDelta),
+        month: lang === 'en' ? EN_MONTHS_SHORT[mIdx] || range.startDate.slice(5, 7) : MYANMAR_MONTHS_SHORT[mIdx] || range.startDate.slice(5, 7),
+        netWorth: Math.round(netWorth - afterDelta) || 0,
       });
     }
     return points;
@@ -113,19 +113,25 @@ export const ForecastView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             <div className="flex items-center gap-1.5 text-[#9BB0C9]">
               <MSym name="savings" size={15} /> {lang === 'en' ? 'Savings' : 'စုငွေ'}
             </div>
-            <div className="font-bold text-emerald-400 tabular-nums mt-1">+{fmtMoney(totalSavings)}</div>
+            <div className="font-bold text-emerald-400 tabular-nums mt-1">
+              {Math.round(totalSavings) > 0 ? `+${fmtMoney(totalSavings)}` : fmtMoney(totalSavings)}
+            </div>
           </div>
           <div className="rounded-2xl bg-[#16243D] p-3">
             <div className="flex items-center gap-1.5 text-[#9BB0C9]">
               <MSym name="call_received" size={15} /> {lang === 'en' ? 'Receivable' : 'ရရန်'}
             </div>
-            <div className="font-bold text-sky-300 tabular-nums mt-1">+{fmtMoney(totalReceivable)}</div>
+            <div className="font-bold text-sky-300 tabular-nums mt-1">
+              {Math.round(totalReceivable) > 0 ? `+${fmtMoney(totalReceivable)}` : fmtMoney(totalReceivable)}
+            </div>
           </div>
           <div className="rounded-2xl bg-[#16243D] p-3">
             <div className="flex items-center gap-1.5 text-[#9BB0C9]">
               <MSym name="call_made" size={15} /> {lang === 'en' ? 'Payable' : 'ပေးရန်'}
             </div>
-            <div className="font-bold text-rose-400 tabular-nums mt-1">-{fmtMoney(totalPayable)}</div>
+            <div className="font-bold text-rose-400 tabular-nums mt-1">
+              {Math.round(totalPayable) > 0 ? `-${fmtMoney(totalPayable)}` : fmtMoney(totalPayable)}
+            </div>
           </div>
         </div>
       </section>
@@ -145,15 +151,25 @@ export const ForecastView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 </linearGradient>
               </defs>
               <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" vertical={false} />
-              <XAxis dataKey="month" tick={{ fill: 'var(--chart-axis)', fontSize: 11 }} axisLine={false} tickLine={false} />
+              <XAxis dataKey="month" interval={0} tick={{ fill: 'var(--chart-axis)', fontSize: 11 }} axisLine={false} tickLine={false} />
               <YAxis tickFormatter={(v) => formatCompactKs(Number(v))} tick={{ fill: 'var(--chart-axis)', fontSize: 10 }} axisLine={false} tickLine={false} />
+              <ReferenceLine y={0} stroke="var(--chart-axis)" strokeOpacity={0.45} strokeDasharray="3 3" />
               <Tooltip
                 contentStyle={{ backgroundColor: 'var(--chart-tooltip-bg)', border: '1px solid var(--chart-tooltip-border)', borderRadius: '14px', color: 'var(--text-primary)', fontSize: '12px' }}
                 itemStyle={{ color: 'var(--text-primary)' }}
                 labelStyle={{ color: 'var(--text-secondary)' }}
                 formatter={(val) => fmtMoney(Number(val))}
               />
-              <Area type="monotone" dataKey="netWorth" name={getText(lang, 'netWorth')} stroke="var(--accent)" strokeWidth={2.5} fill="url(#nwGrad)" />
+              <Area
+                type="monotone"
+                dataKey="netWorth"
+                name={getText(lang, 'netWorth')}
+                stroke="var(--accent)"
+                strokeWidth={2.5}
+                fill="url(#nwGrad)"
+                dot={{ r: 3.5, fill: 'var(--accent)', strokeWidth: 0 }}
+                activeDot={{ r: 5 }}
+              />
             </AreaChart>
           </ResponsiveContainer>
         </div>

@@ -133,7 +133,7 @@ export function evaluateDeterministicRules(req: OversightRequest, lang: 'my' | '
   if (typeof req.amount === 'number' && req.amount > SAFE_AMOUNT_LIMIT_KS) {
     return {
       kind: 'ambiguous',
-      reason: `High-value transaction (${req.amount.toLocaleString()} Ks > ${SAFE_AMOUNT_LIMIT_KS.toLocaleString()} Ks).`,
+      reason: lang === 'en' ? `High-value transaction (${req.amount.toLocaleString()} Ks > ${SAFE_AMOUNT_LIMIT_KS.toLocaleString()} Ks).` : `ပမာဏမြင့် မှတ်တမ်း (${req.amount.toLocaleString()} ကျပ် > ${SAFE_AMOUNT_LIMIT_KS.toLocaleString()} ကျပ်)။`,
     };
   }
 
@@ -166,15 +166,17 @@ export async function runSecurityOversight(
   mode: OversightMode,
   lang: 'my' | 'en',
   isOnline: boolean,
-  customApiKey?: string
+  customApiKey?: string,
+  onPending?: (entry: OversightLogEntry) => void
 ): Promise<OversightDecision> {
   const now = new Date().toISOString();
+  const entryId = generateId('ov');
 
   if (mode === 'off') {
     return {
       allowed: true,
       entry: {
-        id: generateId('ov'),
+        id: entryId,
         timestamp: now,
         action: req.action,
         summary: req.summary,
@@ -195,6 +197,21 @@ export async function runSecurityOversight(
   // Only AMBIGUOUS calls invoke the AI reviewer model!
   if (ruleResult.kind === 'ambiguous') {
     source = 'ai_reviewer';
+    if (onPending) {
+      onPending({
+        id: entryId,
+        timestamp: now,
+        action: req.action,
+        summary: req.summary,
+        source: 'ai_reviewer',
+        verdict: mode === 'monitor' ? 'monitored' : 'blocked',
+        mode,
+        reason:
+          lang === 'en'
+            ? `Pending AI review (${ruleResult.reason})`
+            : `AI စစ်ဆေးနေပါသည် (${ruleResult.reason})`,
+      });
+    }
     if (!isOnline) {
       finalAllowed = mode === 'monitor';
       reason =
@@ -202,10 +219,13 @@ export async function runSecurityOversight(
           ? `Ambiguous call (${ruleResult.reason}) while offline — flagged for safety.`
           : `သံသယဖြစ်ဖွယ် လုပ်ဆောင်ချက် (${ruleResult.reason}) — အော့ဖ်လိုင်းဖြစ်နေ၍ သတိထားရန် မှတ်သားထားပါသည်။`;
     } else {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 25000) : null;
       try {
         const res = await fetch('/api/oversight/review', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller?.signal,
           body: JSON.stringify({
             action: req.action,
             amount: req.amount,
@@ -215,20 +235,33 @@ export async function runSecurityOversight(
             customApiKey: customApiKey || undefined,
           }),
         });
-        const json = await res.json();
+        const json = await res.json().catch(() => ({}));
         if (res.ok && (json.verdict === 'allow' || json.verdict === 'block')) {
           finalAllowed = json.verdict === 'allow';
           reason = json.reason || ruleResult.reason;
         } else {
+          source = 'rule';
           finalAllowed = false;
-          reason = json.error || ruleResult.reason;
+          const fallbackDetail = json.reason || json.error || ruleResult.reason;
+          reason =
+            lang === 'en'
+              ? `Rule-based fallback applied (${fallbackDetail}).`
+              : `AI စစ်ဆေးမှု မရနိုင်သဖြင့် Rule-based စစ်ဆေးမှု fallback သုံးထားပါသည် (${fallbackDetail})။`;
         }
-      } catch {
+      } catch (err) {
+        source = 'rule';
+        const isTimeout = err instanceof Error && err.name === 'AbortError';
         finalAllowed = false;
         reason =
           lang === 'en'
-            ? `AI reviewer unreachable for ambiguous action (${ruleResult.reason}).`
-            : `AI စစ်ဆေးသူ ချိတ်ဆက်မရပါ (${ruleResult.reason})။`;
+            ? isTimeout
+              ? `AI reviewer timed out — rule-based fallback applied (${ruleResult.reason}).`
+              : `AI reviewer unreachable — rule-based fallback applied (${ruleResult.reason}).`
+            : isTimeout
+            ? `AI စစ်ဆေးသူ တုံ့ပြန်မှု ကြာမြင့်နေသဖြင့် Rule-based စစ်ဆေးမှု fallback သုံးထားပါသည် (${ruleResult.reason})။`
+            : `AI စစ်ဆေးသူ ချိတ်ဆက်မရသဖြင့် Rule-based စစ်ဆေးမှု fallback သုံးထားပါသည် (${ruleResult.reason})။`;
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
   }
@@ -250,7 +283,7 @@ export async function runSecurityOversight(
   return {
     allowed: allowedOut,
     entry: {
-      id: generateId('ov'),
+      id: entryId,
       timestamp: now,
       action: req.action,
       summary: req.summary,

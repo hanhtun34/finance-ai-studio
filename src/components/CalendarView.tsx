@@ -546,7 +546,7 @@ export const CalendarView: React.FC<{
 
         <div className="grid grid-cols-7 gap-1 mb-1">
           {weekdays.map((wd) => (
-            <div key={wd} className="text-center text-[10px] font-medium text-[#9BB0C9] py-1">
+            <div key={wd} className="text-center text-[11px] font-medium text-[#CBD5E1] py-1">
               {wd}
             </div>
           ))}
@@ -560,6 +560,8 @@ export const CalendarView: React.FC<{
             const isSelected = sequenceMode === 'normal' && selectedDate === dateStr;
             const isToday = dateStr === today;
             const hasHidden = hiddenNotesUnlocked && hiddenNoteDates.has(dateStr);
+            const hasDueDebt = data.debts.some((d) => !d.settled && d.amount - d.paidAmount > 0 && d.dueDate === dateStr);
+            const isDueOverdue = hasDueDebt && dateStr < today;
 
             return (
               <button
@@ -582,18 +584,23 @@ export const CalendarView: React.FC<{
                   {dayNum}
                 </span>
                 <div className="mt-0.5 w-full space-y-0.5 text-center leading-none">
-                  {totals?.inc ? (
-                    <div className="text-[8px] sm:text-[9px] text-emerald-400 tabular-nums truncate">
+                  {totals && Math.round(totals.inc) > 0 ? (
+                    <div className="text-[10px] sm:text-[11px] text-emerald-400 tabular-nums truncate leading-tight">
                       +{formatCompactKs(totals.inc)}
                     </div>
                   ) : null}
-                  {totals?.exp ? (
-                    <div className="text-[8px] sm:text-[9px] text-rose-400 tabular-nums truncate">
+                  {totals && Math.round(totals.exp) > 0 ? (
+                    <div className="text-[10px] sm:text-[11px] text-rose-400 tabular-nums truncate leading-tight">
                       -{formatCompactKs(totals.exp)}
                     </div>
                   ) : null}
+                  {hasDueDebt && (
+                    <div className={`text-[10px] font-semibold leading-none truncate ${isDueOverdue ? 'text-rose-300' : 'text-amber-300'}`}>
+                      {lang === 'en' ? 'Due' : 'အကြွေး'}
+                    </div>
+                  )}
                   {hasHidden && (
-                    <div className="text-[8px] text-cyan-300 font-semibold leading-none">
+                    <div className="text-[10px] text-cyan-300 font-semibold leading-none">
                       {lang === 'en' ? 'Note' : 'မှတ်စု'}
                     </div>
                   )}

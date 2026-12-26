@@ -1,18 +1,21 @@
 import React, { useMemo, useState } from 'react';
 import { Transaction, TransactionType } from '../types';
 import { useFinance } from '../context/FinanceContext';
-import { formatBurmeseDate, formatKs } from '../utils/format';
+import { formatBurmeseDate, formatMoney } from '../utils/format';
 import { isDateInRange } from '../utils/period';
 import { PeriodSwitcher, TransactionRow } from './SharedFinance';
 import { BottomSheet, ConfirmDialog, EmptyState } from './UI';
-import { DynamicIcon } from '../utils/icons';
+import { DynamicIcon, WalletIconChip } from '../utils/icons';
 import { MSym } from './MSym';
 import { getText } from '../i18n/translations';
 
 export const TransactionsView: React.FC<{
   onEditTx: (tx: Transaction) => void;
+  onDuplicateTx: (tx: Transaction) => void;
   onAddNew: () => void;
-}> = ({ onEditTx, onAddNew }) => {
+  onOpenQuickAdd: () => void;
+  onOpenBulkAdd: () => void;
+}> = ({ onEditTx, onDuplicateTx, onAddNew, onOpenQuickAdd, onOpenBulkAdd }) => {
   const { data, currentPeriod, lang, bulkDeleteTransactions, bulkUpdateTransactions } = useFinance();
 
   const [query, setQuery] = useState('');
@@ -28,8 +31,7 @@ export const TransactionsView: React.FC<{
   const [bulkSheet, setBulkSheet] = useState<null | 'category' | 'wallet' | 'tag'>(null);
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
 
-  const fmtMoney = (n: number) =>
-    lang === 'en' ? `${Math.round(n).toLocaleString('en-US')} Ks` : formatKs(n);
+  const fmtMoney = (n: number) => formatMoney(n, lang);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -103,7 +105,25 @@ export const TransactionsView: React.FC<{
         <h1 className="text-lg font-bold text-[#E8EFF8]">
           {lang === 'en' ? 'Transactions' : 'မှတ်တမ်းများ'}
         </h1>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onOpenQuickAdd}
+            aria-label={lang === 'en' ? 'Quick Add' : 'အမြန်ထည့်'}
+            title={lang === 'en' ? 'Quick Add' : 'အမြန်ထည့်'}
+            className="min-h-[40px] w-10 rounded-2xl bg-[#0F1A2E] text-cyan-300 border border-cyan-400/25 hover:bg-[#16243D] flex items-center justify-center shrink-0"
+          >
+            <MSym name="bolt" size={18} filled />
+          </button>
+          <button
+            type="button"
+            onClick={onOpenBulkAdd}
+            aria-label={lang === 'en' ? 'Bulk Add' : 'စုပြုံထည့်'}
+            title={lang === 'en' ? 'Bulk Add' : 'စုပြုံထည့်'}
+            className="min-h-[40px] w-10 rounded-2xl bg-[#0F1A2E] text-[#CBD5E1] border border-slate-400/15 hover:bg-[#16243D] flex items-center justify-center shrink-0"
+          >
+            <MSym name="playlist_add" size={19} />
+          </button>
           <button
             type="button"
             onClick={() => (bulkMode ? exitBulkMode() : setBulkMode(true))}
@@ -177,7 +197,7 @@ export const TransactionsView: React.FC<{
             {getText(lang, 'income')} ({filtered.filter((t) => t.type === 'income').length})
           </div>
           <div className="text-sm sm:text-base font-bold text-emerald-400 tabular-nums mt-0.5 truncate">
-            +{fmtMoney(totals.inc)}
+            {Math.round(totals.inc) > 0 ? `+${fmtMoney(totals.inc)}` : fmtMoney(totals.inc)}
           </div>
         </div>
         <div className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 px-4 py-3 min-w-0">
@@ -185,7 +205,7 @@ export const TransactionsView: React.FC<{
             {getText(lang, 'expense')} ({filtered.filter((t) => t.type === 'expense').length})
           </div>
           <div className="text-sm sm:text-base font-bold text-rose-400 tabular-nums mt-0.5 truncate">
-            -{fmtMoney(totals.exp)}
+            {Math.round(totals.exp) > 0 ? `-${fmtMoney(totals.exp)}` : fmtMoney(totals.exp)}
           </div>
         </div>
       </div>
@@ -193,7 +213,7 @@ export const TransactionsView: React.FC<{
       {/* Grouped list */}
       {grouped.length === 0 ? (
         <EmptyState
-          icon={<MSym name="filter_list" size={24} />}
+          icon={<MSym name="filter_list" size={28} />}
           title={lang === 'en' ? 'No matching records' : 'မှတ်တမ်း မတွေ့ရှိပါ'}
           description={
             lang === 'en'
@@ -228,6 +248,7 @@ export const TransactionsView: React.FC<{
                       selected={selectedIds.has(tx.id)}
                       onToggleSelect={() => toggleSelect(tx.id)}
                       onClick={() => onEditTx(tx)}
+                      onDuplicate={onDuplicateTx}
                     />
                   ))}
                 </div>
@@ -315,7 +336,7 @@ export const TransactionsView: React.FC<{
                     walletFilter === w.id ? 'bg-cyan-400/15 border-cyan-400/50 text-cyan-200' : 'bg-[#16243D] border-slate-400/15 text-[#CBD5E1]'
                   }`}
                 >
-                  <DynamicIcon name={w.icon} size={15} />
+                  <WalletIconChip wallet={w} sizeClass="h-5 w-5" roundedClass="rounded-md" iconSize={13} filled />
                   {w.name}
                 </button>
               ))}
@@ -432,8 +453,8 @@ export const TransactionsView: React.FC<{
               }}
               className="min-h-[52px] p-3 rounded-2xl bg-[#16243D] border border-slate-400/12 hover:border-cyan-400/45 flex items-center gap-2 text-left"
             >
-              <div className="h-8 w-8 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${c.color}22`, color: c.color }}>
-                <DynamicIcon name={c.icon} size={17} />
+              <div className="h-9 w-9 rounded-2xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${c.color}24`, color: c.color }}>
+                <DynamicIcon name={c.icon} size={19} filled />
               </div>
               <span className="text-xs text-[#E8EFF8] truncate">{c.name}</span>
             </button>
@@ -458,9 +479,7 @@ export const TransactionsView: React.FC<{
               }}
               className="w-full min-h-[52px] p-3 rounded-2xl bg-[#16243D] border border-slate-400/12 hover:border-cyan-400/45 flex items-center gap-3 text-left"
             >
-              <div className="h-9 w-9 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${w.color}22`, color: w.color }}>
-                <DynamicIcon name={w.icon} size={18} />
-              </div>
+              <WalletIconChip wallet={w} sizeClass="h-10 w-10" roundedClass="rounded-2xl" iconSize={22} filled />
               <span className="text-sm text-[#E8EFF8] truncate">{w.name}</span>
             </button>
           ))}

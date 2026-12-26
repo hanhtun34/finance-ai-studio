@@ -3,11 +3,20 @@ import { Transaction, TransactionType } from '../types';
 import { useFinance } from '../context/FinanceContext';
 import { BottomSheet, ConfirmDialog, FieldPickerButton } from './UI';
 import { CalculatorSheet } from './CalculatorSheet';
-import { currentTimeStr, formatBurmeseDate, formatKs, safeParseNumber, todayDateStr } from '../utils/format';
+import { currentTimeStr, formatBurmeseDate, formatMoney, safeParseNumber, todayDateStr } from '../utils/format';
 import { checkBudgetOverpay, findDuplicateTransaction, generateClientRequestId } from '../utils/financeHelpers';
-import { DynamicIcon } from '../utils/icons';
+import { DynamicIcon, WalletIconChip } from '../utils/icons';
 import { MSym } from './MSym';
 import { getText } from '../i18n/translations';
+import {
+  buildDuplicateDraft,
+  getDefaultCategoryForType,
+  getDefaultWalletForType,
+  getRecentNotes,
+  yangonCurrentTimeStr,
+  yangonTodayDateStr,
+} from '../utils/entryHelpers';
+import { TemplateDraft } from './TemplatesSheet';
 
 export interface TransactionPreset {
   type?: TransactionType;
@@ -27,11 +36,30 @@ export const TransactionFormSheet: React.FC<{
   editingTx?: Transaction | null;
   preset?: TransactionPreset | null;
   onOpenReceiptScan?: () => void;
-}> = ({ open, onClose, editingTx, preset, onOpenReceiptScan }) => {
-  const { data, lang, walletBalances, budgetUsages, saveTransaction, deleteTransaction, saveTag } = useFinance();
+  onDuplicatePrefill?: (preset: TransactionPreset) => void;
+  onSaveAsTemplate?: (draft: TemplateDraft) => void;
+}> = ({
+  open,
+  onClose,
+  editingTx,
+  preset,
+  onOpenReceiptScan,
+  onDuplicatePrefill,
+  onSaveAsTemplate,
+}) => {
+  const {
+    data,
+    lang,
+    walletBalances,
+    budgetUsages,
+    entryMemory,
+    saveTransaction,
+    duplicateTransactionToday,
+    deleteTransaction,
+    saveTag,
+  } = useFinance();
 
-  const fmtMoney = (n: number) =>
-    lang === 'en' ? `${n < 0 ? '-' : ''}${Math.abs(Math.round(n)).toLocaleString('en-US')} Ks` : formatKs(n);
+  const fmtMoney = (n: number) => formatMoney(n, lang);
 
   const [type, setType] = useState<TransactionType>('expense');
   const [amountRaw, setAmountRaw] = useState('');
@@ -80,18 +108,24 @@ export const TransactionFormSheet: React.FC<{
       const nextType = preset?.type || 'expense';
       setType(nextType);
       setAmountRaw(preset?.amount && preset.amount > 0 ? String(Math.round(preset.amount)) : '');
-      const defaultW = preset?.walletId || data.wallets[0]?.id || '';
+      const defaultW =
+        preset?.walletId ||
+        getDefaultWalletForType(data.wallets, entryMemory, nextType, 'from');
       setWalletId(defaultW);
-      const otherW = preset?.toWalletId || data.wallets.find((w) => w.id !== defaultW)?.id || '';
+      const otherW =
+        preset?.toWalletId ||
+        getDefaultWalletForType(data.wallets, entryMemory, 'transfer', 'to', defaultW);
       setToWalletId(otherW);
-      const catPool = data.categories.filter((c) => c.type === (nextType === 'income' ? 'income' : 'expense'));
-      setCategoryId(preset?.categoryId || catPool[0]?.id || '');
-      setDate(preset?.date || todayDateStr());
-      setTime(preset?.time || currentTimeStr());
+      setCategoryId(
+        preset?.categoryId ||
+          getDefaultCategoryForType(data.categories, entryMemory, nextType)
+      );
+      setDate(preset?.date || yangonTodayDateStr());
+      setTime(preset?.time || yangonCurrentTimeStr());
       setNote(preset?.note || '');
       setTagIds(preset?.tagIds || []);
     }
-  }, [open, editingTx, preset, data.wallets, data.categories]);
+  }, [open, editingTx, preset, data.wallets, data.categories, entryMemory]);
 
   const selectedWallet = data.wallets.find((w) => w.id === walletId);
   const selectedToWallet = data.wallets.find((w) => w.id === toWalletId);
@@ -100,6 +134,13 @@ export const TransactionFormSheet: React.FC<{
     () => data.categories.filter((c) => c.type === (type === 'income' ? 'income' : 'expense')),
     [data.categories, type]
   );
+
+  const noteSuggestions = useMemo(() => {
+    const all = getRecentNotes(entryMemory, data.transactions, 10);
+    const q = note.trim().toLowerCase();
+    if (!q) return all.slice(0, 6);
+    return all.filter((n) => n.toLowerCase().includes(q) && n.toLowerCase() !== q).slice(0, 5);
+  }, [entryMemory, data.transactions, note]);
 
   const selectedTagNames = tagIds
     .map((id) => data.tags.find((t) => t.id === id)?.name)
@@ -265,7 +306,8 @@ export const TransactionFormSheet: React.FC<{
                   setError(null);
                 }}
                 placeholder="0"
-                className="flex-1 min-w-0 bg-transparent text-2xl font-bold text-[#E8EFF8] tabular-nums focus:outline-none placeholder:text-slate-600"
+                aria-label={lang === 'en' ? 'Amount in Ks' : 'ပမာဏ (ကျပ်)'}
+                className="flex-1 min-w-0 bg-transparent text-2xl font-bold text-[#E8EFF8] tabular-nums focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 rounded-lg placeholder:text-slate-500"
               />
               <button
                 type="button"
@@ -295,24 +337,35 @@ export const TransactionFormSheet: React.FC<{
             }
             valueText={selectedWallet ? `${selectedWallet.name} (${fmtMoney(walletBalances[selectedWallet.id] ?? 0)})` : ''}
             accentColor={selectedWallet?.color}
-            icon={<DynamicIcon name={selectedWallet?.icon || 'wallet'} size={20} />}
+            rawIcon
+            icon={<WalletIconChip wallet={selectedWallet} sizeClass="h-10 w-10" roundedClass="rounded-2xl" iconSize={22} filled />}
             onClick={() => setPickerOpen('wallet')}
           />
 
           {type === 'transfer' ? (
-            <FieldPickerButton
-              label={lang === 'en' ? 'To Wallet *' : 'လက်ခံမည့် ပိုက်ဆံအိတ် *'}
-              valueText={selectedToWallet ? `${selectedToWallet.name} (${fmtMoney(walletBalances[selectedToWallet.id] ?? 0)})` : ''}
-              accentColor={selectedToWallet?.color}
-              icon={<DynamicIcon name={selectedToWallet?.icon || 'wallet'} size={20} />}
-              onClick={() => setPickerOpen('toWallet')}
-            />
+            <div className="space-y-1.5">
+              <FieldPickerButton
+                label={lang === 'en' ? 'To Wallet *' : 'လက်ခံမည့် ပိုက်ဆံအိတ် *'}
+                valueText={selectedToWallet ? `${selectedToWallet.name} (${fmtMoney(walletBalances[selectedToWallet.id] ?? 0)})` : ''}
+                accentColor={selectedToWallet?.color}
+                rawIcon
+                icon={<WalletIconChip wallet={selectedToWallet} sizeClass="h-10 w-10" roundedClass="rounded-2xl" iconSize={22} filled />}
+                onClick={() => setPickerOpen('toWallet')}
+              />
+              {walletId && toWalletId && walletId === toWalletId && (
+                <p role="alert" className="text-xs text-amber-300 bg-amber-500/10 border border-amber-400/25 rounded-xl px-3 py-2">
+                  {lang === 'en'
+                    ? 'Source and destination wallets cannot be the same.'
+                    : 'လွှဲထုတ်မည့် အကောင့်နှင့် လက်ခံမည့် အကောင့် တူညီ၍ မရပါ။'}
+                </p>
+              )}
+            </div>
           ) : (
             <FieldPickerButton
               label={lang === 'en' ? 'Category *' : 'အသုံးစရိတ် / ဝင်ငွေ အမျိုးအစား *'}
               valueText={selectedCategory?.name || ''}
               accentColor={selectedCategory?.color}
-              icon={<DynamicIcon name={selectedCategory?.icon || 'layers'} size={20} />}
+              icon={<DynamicIcon name={selectedCategory?.icon || 'layers'} size={22} filled />}
               onClick={() => setPickerOpen('category')}
             />
           )}
@@ -332,20 +385,88 @@ export const TransactionFormSheet: React.FC<{
             onClick={() => setPickerOpen('tags')}
           />
 
-          {/* Note input */}
-          <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-3 focus-within:border-cyan-400/60 transition-colors">
-            <label className="block text-[11px] text-[#9BB0C9] mb-1">
-              {lang === 'en' ? 'Note' : 'မှတ်ချက်'}
-            </label>
-            <input
-              type="text"
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              placeholder={lang === 'en' ? 'e.g., Lunch, Taxi...' : 'ဥပမာ - နေ့လည်စာ၊ ကားခ...'}
-              maxLength={160}
-              className="w-full bg-transparent text-sm text-[#E8EFF8] focus:outline-none placeholder:text-slate-600"
-            />
+          {/* Note input with recent-note autocomplete chips */}
+          <div className="space-y-1.5">
+            <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-3 focus-within:border-cyan-400/60 transition-colors">
+              <label className="block text-[11px] text-[#9BB0C9] mb-1">
+                {lang === 'en' ? 'Note' : 'မှတ်ချက်'}
+              </label>
+              <input
+                type="text"
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder={lang === 'en' ? 'e.g., Lunch, Taxi...' : 'ဥပမာ - နေ့လည်စာ၊ ကားခ...'}
+                aria-label={lang === 'en' ? 'Note' : 'မှတ်ချက်'}
+                maxLength={160}
+                className="w-full bg-transparent text-sm text-[#E8EFF8] focus:outline-none placeholder:text-slate-600"
+              />
+            </div>
+            {noteSuggestions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
+                {noteSuggestions.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setNote(s)}
+                    className="min-h-[28px] px-2.5 rounded-full bg-[#111E34] border border-slate-400/15 text-[11px] text-[#CBD5E1] hover:border-cyan-400/40 whitespace-nowrap shrink-0"
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
+
+          {editingTx && (onDuplicatePrefill || onSaveAsTemplate) && (
+            <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+              {onDuplicatePrefill && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const draft = buildDuplicateDraft(editingTx);
+                    onClose();
+                    onDuplicatePrefill(draft);
+                  }}
+                  className="min-h-[38px] px-1.5 rounded-xl bg-[#16243D] border border-slate-400/15 text-cyan-200 text-[11px] font-semibold flex items-center justify-center gap-1 hover:border-cyan-400/40"
+                >
+                  <MSym name="content_copy" size={14} />
+                  <span className="truncate">{lang === 'en' ? 'Duplicate' : 'မိတ္တူကူး'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  duplicateTransactionToday(editingTx.id);
+                  onClose();
+                }}
+                className="min-h-[38px] px-1.5 rounded-xl bg-[#16243D] border border-slate-400/15 text-emerald-300 text-[11px] font-semibold flex items-center justify-center gap-1 hover:border-emerald-400/40"
+              >
+                <MSym name="today" size={14} />
+                <span className="truncate">{lang === 'en' ? 'Copy today' : 'ဒီနေ့ကူး'}</span>
+              </button>
+              {onSaveAsTemplate && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onSaveAsTemplate({
+                      name: editingTx.note || selectedCategory?.name || '',
+                      type: editingTx.type,
+                      amount: editingTx.amount,
+                      walletId: editingTx.walletId,
+                      toWalletId: editingTx.toWalletId,
+                      categoryId: editingTx.categoryId,
+                      note: editingTx.note,
+                    });
+                  }}
+                  className="min-h-[38px] px-1.5 rounded-xl bg-[#16243D] border border-slate-400/15 text-amber-200 text-[11px] font-semibold flex items-center justify-center gap-1 hover:border-amber-400/40"
+                >
+                  <MSym name="bookmark_add" size={15} />
+                  <span className="truncate">{lang === 'en' ? 'Template' : 'Template'}</span>
+                </button>
+              )}
+            </div>
+          )}
 
           {error && (
             <p className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3 py-2">
@@ -366,7 +487,8 @@ export const TransactionFormSheet: React.FC<{
             )}
             <button
               type="submit"
-              className="flex-1 min-h-[48px] rounded-2xl bg-cyan-400 text-[#061220] text-sm font-bold hover:bg-cyan-300 active:scale-[0.99] transition-all"
+              disabled={type === 'transfer' && Boolean(walletId && toWalletId && walletId === toWalletId)}
+              className="flex-1 min-h-[48px] rounded-2xl bg-cyan-400 text-[#061220] text-sm font-bold hover:bg-cyan-300 active:scale-[0.99] transition-all disabled:opacity-45 disabled:cursor-not-allowed"
             >
               {getText(lang, 'save')}
             </button>
@@ -383,36 +505,41 @@ export const TransactionFormSheet: React.FC<{
               { val: 'income', title: getText(lang, 'income'), desc: lang === 'en' ? 'Money into wallet' : 'ပိုက်ဆံအိတ်သို့ ဝင်ငွေ', color: '#34D399', icon: 'south_west' },
               { val: 'transfer', title: getText(lang, 'transfer'), desc: lang === 'en' ? 'Excluded from income/expense totals' : 'ဝင်ငွေ/အသုံးစရိတ်တွင် မထည့်သွင်းပါ', color: '#22D3EE', icon: 'swap_horiz' },
             ] as const
-          ).map((item) => (
-            <button
-              key={item.val}
-              type="button"
-              onClick={() => {
-                setType(item.val);
-                if (item.val !== 'transfer') {
-                  const pool = data.categories.filter((c) => c.type === item.val);
-                  if (!pool.some((c) => c.id === categoryId)) {
-                    setCategoryId(pool[0]?.id || '');
+          ).map((item) => {
+            const isSelected = type === item.val;
+            return (
+              <button
+                key={item.val}
+                type="button"
+                onClick={() => {
+                  setType(item.val);
+                  if (item.val !== 'transfer') {
+                    const pool = data.categories.filter((c) => c.type === item.val);
+                    if (!pool.some((c) => c.id === categoryId)) {
+                      setCategoryId(pool[0]?.id || '');
+                    }
                   }
-                }
-                setPickerOpen(null);
-              }}
-              className={`w-full min-h-[60px] flex items-center justify-between gap-3 p-3.5 rounded-2xl border transition-colors text-left ${
-                type === item.val ? 'bg-cyan-400/10 border-cyan-400/40' : 'bg-[#16243D] border-slate-400/12 hover:bg-[#1D2E4D]'
-              }`}
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="h-10 w-10 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${item.color}22`, color: item.color }}>
-                  <MSym name={item.icon} size={20} />
+                  setPickerOpen(null);
+                }}
+                className={`m3-state-layer w-full min-h-[60px] flex items-center justify-between gap-3 p-3.5 rounded-2xl transition-colors text-left ${
+                  isSelected
+                    ? 'bg-[var(--m3-secondary-container)] text-[var(--m3-on-secondary-container)]'
+                    : 'bg-[#16243D] hover:bg-[#1D2E4D]'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="h-10 w-10 rounded-2xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${item.color}24`, color: item.color }}>
+                    <MSym name={item.icon} size={22} filled={isSelected} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className={`text-sm ${isSelected ? 'font-semibold' : 'font-medium'} text-[#E8EFF8]`}>{item.title}</div>
+                    <div className="text-xs text-[#9BB0C9]">{item.desc}</div>
+                  </div>
                 </div>
-                <div className="min-w-0">
-                  <div className="text-sm font-semibold text-[#E8EFF8]">{item.title}</div>
-                  <div className="text-xs text-[#9BB0C9]">{item.desc}</div>
-                </div>
-              </div>
-              {type === item.val && <MSym name="check" size={20} className="text-cyan-300 shrink-0" />}
-            </button>
-          ))}
+                {isSelected && <MSym name="check_circle" size={20} filled className="text-cyan-300 shrink-0" />}
+              </button>
+            );
+          })}
         </div>
       </BottomSheet>
 
@@ -434,20 +561,20 @@ export const TransactionFormSheet: React.FC<{
                   else setWalletId(w.id);
                   setPickerOpen(null);
                 }}
-                className={`w-full min-h-[58px] flex items-center justify-between gap-3 p-3.5 rounded-2xl border transition-colors text-left ${
-                  isSelected ? 'bg-cyan-400/10 border-cyan-400/40' : 'bg-[#16243D] border-slate-400/12 hover:bg-[#1D2E4D]'
+                className={`m3-state-layer w-full min-h-[58px] flex items-center justify-between gap-3 p-3.5 rounded-2xl transition-colors text-left ${
+                  isSelected
+                    ? 'bg-[var(--m3-secondary-container)] text-[var(--m3-on-secondary-container)]'
+                    : 'bg-[#16243D] hover:bg-[#1D2E4D]'
                 }`}
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <div className="h-10 w-10 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${w.color}22`, color: w.color }}>
-                    <DynamicIcon name={w.icon} size={20} />
-                  </div>
+                  <WalletIconChip wallet={w} sizeClass="h-10 w-10" roundedClass="rounded-2xl" iconSize={22} filled />
                   <div className="min-w-0">
-                    <div className="text-sm font-medium text-[#E8EFF8] truncate">{w.name}</div>
+                    <div className={`text-sm ${isSelected ? 'font-semibold' : 'font-medium'} text-[#E8EFF8] truncate`}>{w.name}</div>
                     <div className="text-xs text-[#9BB0C9] tabular-nums">{fmtMoney(walletBalances[w.id] ?? 0)}</div>
                   </div>
                 </div>
-                {isSelected && <MSym name="check" size={20} className="text-cyan-300 shrink-0" />}
+                {isSelected && <MSym name="check_circle" size={20} filled className="text-cyan-300 shrink-0" />}
               </button>
             );
           })}
@@ -467,14 +594,16 @@ export const TransactionFormSheet: React.FC<{
                   setCategoryId(c.id);
                   setPickerOpen(null);
                 }}
-                className={`min-h-[58px] flex items-center gap-2.5 p-3 rounded-2xl border transition-colors text-left ${
-                  isSelected ? 'bg-cyan-400/12 border-cyan-400/45' : 'bg-[#16243D] border-slate-400/12 hover:bg-[#1D2E4D]'
+                className={`m3-state-layer min-h-[58px] flex items-center gap-2.5 p-3 rounded-2xl transition-colors text-left ${
+                  isSelected
+                    ? 'bg-[var(--m3-secondary-container)] text-[var(--m3-on-secondary-container)]'
+                    : 'bg-[#16243D] hover:bg-[#1D2E4D]'
                 }`}
               >
-                <div className="h-9 w-9 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${c.color}22`, color: c.color }}>
-                  <DynamicIcon name={c.icon} size={19} />
+                <div className="h-10 w-10 rounded-2xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${c.color}24`, color: c.color }}>
+                  <DynamicIcon name={c.icon} size={20} filled={isSelected} />
                 </div>
-                <span className="text-xs font-medium text-[#E8EFF8] leading-snug break-words min-w-0 flex-1">
+                <span className={`text-xs ${isSelected ? 'font-semibold' : 'font-medium'} text-[#E8EFF8] leading-snug break-words min-w-0 flex-1`}>
                   {c.name}
                 </span>
               </button>
@@ -600,7 +729,7 @@ export const TransactionFormSheet: React.FC<{
         message={
           lang === 'en'
             ? 'Delete this transaction? You can undo from the snackbar or History.'
-            : 'ဤမှတ်တမ်းကို ဖျက်လိုက်ပါမည်။ ပြန်ဖျက်မည် (Undo) ဖြင့် ပြန်ယူနိုင်ပါသည်။'
+            : 'ဤမှတ်တမ်းကို ဖျက်လိုက်ပါမည်။ ပြန်ယူမည် (Undo) ဖြင့် ပြန်ယူနိုင်ပါသည်။'
         }
         onConfirm={() => {
           if (editingTx) {

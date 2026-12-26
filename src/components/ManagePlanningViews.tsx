@@ -7,6 +7,7 @@ import { DynamicIcon, PALETTE_COLORS } from '../utils/icons';
 import { BottomSheet, ConfirmDialog, EmptyState, FieldPickerButton } from './UI';
 import { PeriodSwitcher } from './SharedFinance';
 import { CalculatorSheet } from './CalculatorSheet';
+import { ReceiptScanSheet } from './ReceiptScanSheet';
 import { MSym } from './MSym';
 import { getText } from '../i18n/translations';
 
@@ -89,7 +90,7 @@ export const BudgetsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
 
       {budgetUsages.length === 0 ? (
         <EmptyState
-          icon={<MSym name="pie_chart" size={24} />}
+          icon={<MSym name="pie_chart" size={28} />}
           title={lang === 'en' ? 'No budgets yet' : 'ဘတ်ဂျက် မသတ်မှတ်ရသေးပါ'}
           description={lang === 'en' ? 'Set monthly spending limits per category with carry-over.' : 'အမျိုးအစားအလိုက် လစဉ်သုံးစွဲခွင့် သတ်မှတ်ပြီး အလိုအလျောက် စောင့်ကြည့်နိုင်ပါသည်။'}
           actionLabel={getText(lang, 'add')}
@@ -103,8 +104,11 @@ export const BudgetsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
               <div key={b.budget.id} className={`rounded-[24px] bg-[#0F1A2E] border p-4 space-y-3 ${b.overspent ? 'border-rose-400/45' : 'border-slate-400/12'}`}>
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="h-10 w-10 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${b.category.color}22`, color: b.category.color }}>
-                      <DynamicIcon name={b.category.icon} size={20} />
+                    <div
+                      className="h-10 w-10 rounded-2xl flex items-center justify-center shrink-0"
+                      style={{ backgroundColor: `${b.category.color}24`, color: b.category.color }}
+                    >
+                      <DynamicIcon name={b.category.icon} size={22} filled />
                     </div>
                     <div className="min-w-0">
                       <div className="text-sm font-semibold text-[#E8EFF8] truncate">{b.category.name}</div>
@@ -275,7 +279,7 @@ export const RecurringManager: React.FC<{ onBack: () => void }> = ({ onBack }) =
       <SubHeader title={getText(lang, 'recurring')} onBack={onBack} actionLabel={getText(lang, 'add')} onAction={openNew} />
 
       {sorted.length === 0 ? (
-        <EmptyState icon={<MSym name="repeat" size={24} />} title={lang === 'en' ? 'No recurring rules' : 'ပုံမှန်စာရင်း မရှိသေးပါ'} description={lang === 'en' ? 'Schedule rent, bills, or salary automatically.' : 'အိမ်လခ၊ ဘေလ် သို့မဟုတ် လစာကဲ့သို့ ပုံမှန်စာရင်းများကို သတ်မှတ်ထားနိုင်ပါသည်။'} actionLabel={getText(lang, 'add')} onAction={openNew} />
+        <EmptyState icon={<MSym name="repeat" size={28} />} title={lang === 'en' ? 'No recurring rules' : 'ပုံမှန်စာရင်း မရှိသေးပါ'} description={lang === 'en' ? 'Schedule rent, bills, or salary automatically.' : 'အိမ်လခ၊ ဘေလ် သို့မဟုတ် လစာကဲ့သို့ ပုံမှန်စာရင်းများကို သတ်မှတ်ထားနိုင်ပါသည်။'} actionLabel={getText(lang, 'add')} onAction={openNew} />
       ) : (
         <div className="space-y-2.5">
           {sorted.map((r) => {
@@ -290,7 +294,7 @@ export const RecurringManager: React.FC<{ onBack: () => void }> = ({ onBack }) =
                     </div>
                   </div>
                   <div className={`text-sm font-bold tabular-nums whitespace-nowrap ${r.type === 'income' ? 'text-emerald-400' : 'text-rose-400'}`}>
-                    {r.type === 'income' ? '+' : '-'}{fmtMoney(r.amount)}
+                    {Math.round(r.amount) > 0 ? (r.type === 'income' ? '+' : '-') : ''}{fmtMoney(Math.abs(r.amount))}
                   </div>
                 </div>
                 <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-slate-400/10">
@@ -391,6 +395,7 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const [editing, setEditing] = useState<Debt | null>(null);
   const [type, setType] = useState<'payable' | 'receivable'>('payable');
   const [person, setPerson] = useState('');
+  const [phone, setPhone] = useState('');
   const [amountRaw, setAmountRaw] = useState('');
   const [dueDate, setDueDate] = useState(todayDateStr());
   const [walletId, setWalletId] = useState(data.wallets[0]?.id || '');
@@ -399,11 +404,14 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const [payDebt, setPayDebt] = useState<Debt | null>(null);
   const [payAmtRaw, setPayAmtRaw] = useState('');
   const [payWalletId, setPayWalletId] = useState(data.wallets[0]?.id || '');
+  const [scanDebt, setScanDebt] = useState<Debt | null>(null);
+  const [scanOpen, setScanOpen] = useState(false);
   const [deleting, setDeleting] = useState<Debt | null>(null);
   const [calcTarget, setCalcTarget] = useState<null | 'amount' | 'pay'>(null);
   const [overpayConfirm, setOverpayConfirm] = useState<{ debtId: string; amt: number; msg: string } | null>(null);
 
   const fmtMoney = (n: number) => formatMoney(n, lang);
+  const getWalletName = (id?: string) => (id ? data.wallets.find((w) => w.id === id)?.name || '' : '');
   const today = todayDateStr();
   const list = data.debts.filter((d) => filter === 'all' || d.type === filter);
 
@@ -411,6 +419,7 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     setEditing(null);
     setType('payable');
     setPerson('');
+    setPhone('');
     setAmountRaw('');
     setDueDate(todayDateStr());
     setWalletId(data.wallets[0]?.id || '');
@@ -422,7 +431,7 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     e.preventDefault();
     const amount = safeParseNumber(amountRaw);
     if (!person.trim() || amount <= 0) return;
-    saveDebt({ id: editing?.id, type, person: person.trim(), amount, dueDate, walletId, note: note.trim() });
+    saveDebt({ id: editing?.id, type, person: person.trim(), phone: phone.trim() || undefined, amount, dueDate, walletId, note: note.trim() });
     setSheetOpen(false);
   };
 
@@ -466,28 +475,38 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       </div>
 
       {list.length === 0 ? (
-        <EmptyState icon={<MSym name="payments" size={24} />} title={lang === 'en' ? 'No debts yet' : 'အကြွေးစာရင်း မရှိသေးပါ'} description={lang === 'en' ? 'Track money to pay or receive.' : 'ပေးရန် သို့မဟုတ် ရရန် ငွေများကို မှတ်တမ်းတင်နိုင်ပါသည်။'} />
+        <EmptyState icon={<MSym name="payments" size={28} />} title={lang === 'en' ? 'No debts yet' : 'အကြွေးစာရင်း မရှိသေးပါ'} description={lang === 'en' ? 'Track money to pay or receive.' : 'ပေးရန် သို့မဟုတ် ရရန် ငွေများကို မှတ်တမ်းတင်နိုင်ပါသည်။'} />
       ) : (
         <div className="space-y-3">
           {list.map((d) => {
             const remaining = Math.max(0, d.amount - d.paidAmount);
             const overdue = !d.settled && d.dueDate < today;
             const pct = d.amount > 0 ? Math.min(100, Math.round((d.paidAmount / d.amount) * 100)) : 0;
+            const wName = getWalletName(d.walletId);
+            const settledLabel =
+              d.type === 'receivable'
+                ? lang === 'en' ? 'Received' : 'ရပြီး'
+                : lang === 'en' ? 'Paid' : 'ဆပ်ပြီး';
             return (
-              <div key={d.id} className={`rounded-[24px] bg-[#0F1A2E] border p-4 space-y-3 ${d.settled ? 'border-emerald-400/25 opacity-75' : overdue ? 'border-rose-400/50' : 'border-slate-400/12'}`}>
+              <div key={d.id} className={`rounded-[24px] bg-[#0F1A2E] border p-4 space-y-3 ${d.settled ? 'border-emerald-400/25 opacity-80' : overdue ? 'border-rose-400/50' : 'border-slate-400/12'}`}>
                 <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-[#E8EFF8] truncate">
-                      {d.person} · {d.type === 'receivable' ? (lang === 'en' ? 'Receivable' : 'ရရန်') : (lang === 'en' ? 'Payable' : 'ပေးရန်')}
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-semibold text-[#E8EFF8] break-words">
+                      {d.person}{d.phone ? <span className="text-xs font-normal text-[#9BB0C9] ml-1.5 tabular-nums">({d.phone})</span> : null} · {d.type === 'receivable' ? (lang === 'en' ? 'Receivable' : 'ရရန်') : (lang === 'en' ? 'Payable' : 'ပေးရန်')}
                     </div>
-                    <div className={`text-xs mt-0.5 ${overdue ? 'text-rose-300 font-medium' : 'text-[#9BB0C9]'}`}>
-                      {d.settled ? (lang === 'en' ? 'Settled' : 'ကျေအေးပြီး') : (lang === 'en' ? `Due ${d.dueDate}` : `နောက်ဆုံးရက် ${formatBurmeseDate(d.dueDate)}`)}
+                    <div className={`text-xs mt-0.5 break-words ${overdue ? 'text-rose-300 font-medium' : 'text-[#9BB0C9]'}`}>
+                      {d.settled ? settledLabel : (lang === 'en' ? `Due ${d.dueDate}` : `နောက်ဆုံးရက် ${formatBurmeseDate(d.dueDate)}`)}
                       {overdue ? (lang === 'en' ? ' · Overdue' : ' · ရက်လွန်နေပါသည်') : ''}
+                      {wName ? ` · ${wName}` : ''}
                     </div>
                   </div>
                   <div className="text-right shrink-0">
                     <div className={`text-sm font-bold tabular-nums ${d.type === 'receivable' ? 'text-emerald-400' : 'text-rose-400'}`}>{fmtMoney(remaining)}</div>
-                    <div className="text-[11px] text-[#9BB0C9] tabular-nums">{lang === 'en' ? 'Total' : 'စုစုပေါင်း'} {fmtMoney(d.amount)}</div>
+                    <div className="text-[11px] text-[#9BB0C9] tabular-nums">
+                      {d.paidAmount > 0
+                        ? `${settledLabel} ${fmtMoney(d.paidAmount)} / ${fmtMoney(d.amount)}`
+                        : `${lang === 'en' ? 'Total' : 'စုစုပေါင်း'} ${fmtMoney(d.amount)}`}
+                    </div>
                   </div>
                 </div>
                 <div className="h-2 rounded-full bg-[#192844] overflow-hidden">
@@ -495,16 +514,30 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 </div>
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   {!d.settled ? (
-                    <div className="flex gap-2">
-                      <button type="button" onClick={() => { setPayDebt(d); setPayAmtRaw(String(remaining)); setPayWalletId(d.walletId || data.wallets[0]?.id || ''); }} className="min-h-[34px] px-3 rounded-xl bg-cyan-400/15 text-cyan-200 text-xs font-semibold">
-                        {lang === 'en' ? 'Record Payment' : 'တစ်စိတ်တစ်ပိုင်း ဆပ်/ရ'}
+                    <div className="flex gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => { setPayDebt(d); setPayAmtRaw(String(remaining)); setPayWalletId(d.walletId || data.wallets[0]?.id || ''); }}
+                        className="min-h-[34px] px-3 rounded-xl bg-cyan-400/15 text-cyan-200 text-xs font-semibold"
+                      >
+                        {d.type === 'receivable'
+                          ? (lang === 'en' ? 'Receive Repayment' : 'အကြွေးပြန်ရရန်')
+                          : (lang === 'en' ? 'Pay Debt' : 'အကြွေးဆပ်ရန်')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setScanDebt(d); setScanOpen(true); }}
+                        className="min-h-[34px] px-2.5 rounded-xl bg-[#16243D] border border-cyan-400/30 text-cyan-200 text-xs font-semibold flex items-center gap-1"
+                      >
+                        <MSym name="document_scanner" size={15} />
+                        {lang === 'en' ? 'Scan' : 'ပြေစာစကန်'}
                       </button>
                       <button type="button" onClick={() => settleDebt(d.id)} className="min-h-[34px] px-3 rounded-xl bg-emerald-500/15 text-emerald-300 text-xs font-semibold">
                         {lang === 'en' ? 'Settle' : 'ကျေအေးပြီး'}
                       </button>
                     </div>
                   ) : (
-                    <span className="text-xs text-emerald-400 flex items-center gap-1"><MSym name="check_circle" size={16} filled /> {lang === 'en' ? 'Settled' : 'ပေးချေပြီး'}</span>
+                    <span className="text-xs text-emerald-400 flex items-center gap-1"><MSym name="check_circle" size={16} filled /> {settledLabel}</span>
                   )}
                   <button type="button" onClick={() => setDeleting(d)} aria-label={getText(lang, 'delete')} className="p-2 rounded-xl text-rose-300 hover:bg-rose-500/15"><MSym name="delete" size={17} /></button>
                 </div>
@@ -524,6 +557,10 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Person *' : 'လူအမည် *'}</label>
             <input type="text" value={person} onChange={(e) => setPerson(e.target.value)} className="w-full bg-transparent text-sm text-[#E8EFF8] mt-0.5 focus:outline-none" />
           </div>
+          <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
+            <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Phone (Optional)' : 'ဖုန်းနံပါတ် (ထည့်နိုင်)'}</label>
+            <input type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="09..." className="w-full bg-transparent text-sm text-[#E8EFF8] mt-0.5 focus:outline-none tabular-nums" />
+          </div>
           <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5 flex items-end justify-between gap-2">
             <div className="min-w-0 flex-1">
               <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Amount (Ks) *' : 'ပမာဏ (ကျပ်) *'}</label>
@@ -533,6 +570,14 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
               <MSym name="calculate" size={19} />
             </button>
           </div>
+          <label className="block rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
+            <span className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Wallet / Payment Method' : 'ဘာနဲ့ပေး/ရလဲ (ပိုက်ဆံအိတ်)'}</span>
+            <select value={walletId} onChange={(e) => setWalletId(e.target.value)} className="w-full bg-[#16243D] text-sm text-[#E8EFF8] mt-1 focus:outline-none">
+              {data.wallets.map((w) => (
+                <option key={w.id} value={w.id}>{w.name}</option>
+              ))}
+            </select>
+          </label>
           <label className="block rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
             <span className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Due Date' : 'နောက်ဆုံးရက်'}</span>
             <input type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} className="w-full bg-transparent text-sm text-[#E8EFF8] mt-0.5 focus:outline-none" />
@@ -545,12 +590,36 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         </form>
       </BottomSheet>
 
-      <BottomSheet open={Boolean(payDebt)} onClose={() => setPayDebt(null)} title={lang === 'en' ? 'Record Payment' : 'အကြွေးပေးချေမှု မှတ်တမ်း'}>
+      <BottomSheet
+        open={Boolean(payDebt)}
+        onClose={() => setPayDebt(null)}
+        title={
+          payDebt?.type === 'receivable'
+            ? (lang === 'en' ? 'Receive Repayment' : 'အကြွေးပြန်ရရန်')
+            : (lang === 'en' ? 'Pay Debt' : 'အကြွေးဆပ်ရန်')
+        }
+      >
         <form onSubmit={handlePaySubmit} className="space-y-3.5">
-          <div className="text-xs text-[#9BB0C9]">{payDebt?.person} · {fmtMoney(payDebt ? payDebt.amount - payDebt.paidAmount : 0)}</div>
+          <div className="text-xs text-[#9BB0C9] break-words">
+            {payDebt?.person} · {lang === 'en' ? 'Remaining' : 'လက်ကျန်'} {fmtMoney(payDebt ? Math.max(0, payDebt.amount - payDebt.paidAmount) : 0)}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (!payDebt) return;
+              const target = payDebt;
+              setPayDebt(null);
+              setScanDebt(target);
+              setScanOpen(true);
+            }}
+            className="w-full min-h-[44px] rounded-2xl bg-[#16243D] border border-cyan-400/35 hover:bg-[#1D2E4D] text-cyan-200 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+          >
+            <MSym name="document_scanner" size={18} />
+            {lang === 'en' ? 'Scan Receipt (AI Vision)' : 'ပြေစာ စကန်ဖတ်ရန် (AI Vision)'}
+          </button>
           <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5 flex items-end justify-between gap-2">
             <div className="min-w-0 flex-1">
-              <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Amount (Ks)' : 'ပေးချေမည့် ပမာဏ (ကျပ်)'}</label>
+              <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Amount (Ks)' : 'ပေး/ရ ပမာဏ (ကျပ်)'}</label>
               <input type="number" inputMode="decimal" value={payAmtRaw} onChange={(e) => setPayAmtRaw(e.target.value)} className="w-full bg-transparent text-xl font-bold text-[#E8EFF8] tabular-nums mt-0.5 focus:outline-none" />
             </div>
             <button type="button" onClick={() => setCalcTarget('pay')} aria-label={getText(lang, 'calculatorTitle')} className="h-10 w-10 rounded-xl bg-cyan-400/15 border border-cyan-400/30 text-cyan-200 flex items-center justify-center shrink-0 hover:bg-cyan-400/25">
@@ -558,7 +627,7 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             </button>
           </div>
           <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
-            <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Link Wallet' : 'ပိုက်ဆံအိတ် ချိတ်ဆက်မည်'}</label>
+            <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Wallet / Payment Method' : 'ဘာနဲ့ပေး/ရလဲ (ပိုက်ဆံအိတ်)'}</label>
             <select value={payWalletId} onChange={(e) => setPayWalletId(e.target.value)} className="w-full bg-[#16243D] text-sm text-[#E8EFF8] mt-1 focus:outline-none">
               {data.wallets.map((w) => (
                 <option key={w.id} value={w.id}>{w.name}</option>
@@ -568,6 +637,16 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           <button type="submit" className="w-full min-h-[46px] rounded-2xl bg-cyan-400 text-[#061220] text-sm font-bold">{getText(lang, 'confirm')}</button>
         </form>
       </BottomSheet>
+
+      <ReceiptScanSheet
+        open={scanOpen}
+        onClose={() => {
+          setScanOpen(false);
+          setScanDebt(null);
+        }}
+        initialDebt={scanDebt}
+        initialDirection={scanDebt?.type === 'receivable' ? 'income' : scanDebt?.type === 'payable' ? 'expense' : null}
+      />
 
       <ConfirmDialog open={Boolean(deleting)} title={lang === 'en' ? 'Delete Debt' : 'အကြွေး ဖျက်ရန်'} message={lang === 'en' ? `Delete record for "${deleting?.person || ''}"?` : `"${deleting?.person || ''}" ၏ အကြွေးစာရင်းကို ဖျက်မည်လား?`} onConfirm={() => deleting && deleteDebt(deleting.id)} onCancel={() => setDeleting(null)} />
       <ConfirmDialog
@@ -690,7 +769,7 @@ export const SavingsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
       </div>
 
       {data.savingsGoals.length === 0 ? (
-        <EmptyState icon={<MSym name="savings" size={24} />} title={lang === 'en' ? 'No savings goals yet' : 'စုငွေပန်းတိုင် မရှိသေးပါ'} description={lang === 'en' ? 'Create a goal and contribute from any wallet.' : 'ပန်းတိုင်အသစ် ဖန်တီးပြီး ပိုက်ဆံအိတ်မှ စုဆောင်းနိုင်ပါသည်။'} />
+        <EmptyState icon={<MSym name="savings" size={28} />} title={lang === 'en' ? 'No savings goals yet' : 'စုငွေပန်းတိုင် မရှိသေးပါ'} description={lang === 'en' ? 'Create a goal and contribute from any wallet.' : 'ပန်းတိုင်အသစ် ဖန်တီးပြီး ပိုက်ဆံအိတ်မှ စုဆောင်းနိုင်ပါသည်။'} />
       ) : (
         <div className="space-y-3">
           {data.savingsGoals.map((g) => {

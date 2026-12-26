@@ -6,7 +6,9 @@ import { usePWAInstall } from '../hooks/usePWAInstall';
 import { BottomSheet, ConfirmDialog } from './UI';
 import { AvatarDisplay } from './AvatarDisplay';
 import { ThemePickerSheet } from './ThemePickerSheet';
+import { AppIconPickerSheet } from './AppIconPickerSheet';
 import { getThemeName, normalizeThemeId } from '../utils/themes';
+import { getAppIconMeta, normalizeAppIconId } from '../utils/appIcons';
 import { MSym } from './MSym';
 import { getText } from '../i18n/translations';
 
@@ -23,8 +25,8 @@ const MenuRow: React.FC<{
     className="w-full min-h-[58px] px-4 py-3 flex items-center justify-between gap-3 hover:bg-[#16243D]/70 transition-colors text-left"
   >
     <div className="flex items-center gap-3 min-w-0">
-      <div className="h-9 w-9 rounded-xl bg-cyan-400/10 text-cyan-300 flex items-center justify-center shrink-0">
-        <MSym name={icon} size={20} />
+      <div className="m3-tonal-chip h-10 w-10 rounded-2xl flex items-center justify-center shrink-0">
+        <MSym name={icon} size={22} />
       </div>
       <div className="min-w-0">
         <div className="text-sm font-medium text-[#E8EFF8] truncate">{title}</div>
@@ -74,6 +76,7 @@ export const SettingsView: React.FC<{
   // Hidden-until-tapped choosers
   const [langSheetOpen, setLangSheetOpen] = useState(false);
   const [themeSheetOpen, setThemeSheetOpen] = useState(false);
+  const [iconSheetOpen, setIconSheetOpen] = useState(false);
   const [salarySheet, setSalarySheet] = useState(false);
   const [iosGuideOpen, setIosGuideOpen] = useState(false);
   const [confirmDemoDeleteOpen, setConfirmDemoDeleteOpen] = useState(false);
@@ -179,16 +182,37 @@ export const SettingsView: React.FC<{
   const currentThemeId = normalizeThemeId(data.settings.themeId);
   const currentThemeName = getThemeName(currentThemeId, lang);
 
+  const currentAppIconId = normalizeAppIconId(data.settings.appIconId);
+  const currentAppIconMeta = getAppIconMeta(currentAppIconId);
+  const currentAppIconName = lang === 'en' ? currentAppIconMeta.en : currentAppIconMeta.my;
+
   const showProfile = matches(getText(lang, 'profileTitle'), profileName, 'profile avatar name ကိုယ်ရေး အမည်');
   const showOversight = matches(getText(lang, 'securityOversight'), 'security oversight nova ai', oversightBadge);
   const showLang = matches(getText(lang, 'language'), 'language myanmar english ဘာသာစကား');
   const showTheme = matches(getText(lang, 'theme'), currentThemeName, 'theme color dark light mode palette အရောင် အပြင်အဆင်');
+  const showAppIcon = matches('App icon', 'အက်ပ် အိုင်ကွန်', currentAppIconName, 'app icon home screen logo shortcut badge အိုင်ကွန် ပုံ');
   const showPwa = matches(getText(lang, 'pwaInstall'), 'pwa install app offline');
-  const showAppGroup = showOversight || showLang || showTheme || showPwa;
+  const showAppGroup = showOversight || showLang || showTheme || showAppIcon || showPwa;
 
-  const financeRows = [
+  const financeRows: Array<{
+    key: string;
+    icon: string;
+    title: string;
+    subtitle?: string;
+    rightText: string;
+    kw: string;
+    onClick: () => void;
+  }> = [
     { key: 'wallets', icon: 'account_balance_wallet', title: getText(lang, 'wallets'), rightText: `${data.wallets.length}`, kw: 'wallet kpay wave bank cash ပိုက်ဆံအိတ်', onClick: () => onOpenSection('wallets') },
-    { key: 'categories', icon: 'category', title: getText(lang, 'categories'), rightText: `${data.categories.length}`, kw: 'category အမျိုးအစား', onClick: () => onOpenSection('categories') },
+    {
+      key: 'categories',
+      icon: 'category',
+      title: getText(lang, 'categories'),
+      subtitle: lang === 'en' ? 'Add & edit custom categories' : 'ကိုယ်ပိုင် အမျိုးအစား ထပ်တိုး/ပြင်ဆင်ရန်',
+      rightText: `${data.categories.length}`,
+      kw: 'category custom debt lend အမျိုးအစား ကိုယ်ပိုင် အကြွေးဆပ် ငွေချေး အကြွေးပြန်ရ',
+      onClick: () => onOpenSection('categories'),
+    },
     { key: 'budgets', icon: 'pie_chart', title: getText(lang, 'budgets'), rightText: `${data.budgets.length}`, kw: 'budget carry over ဘတ်ဂျက်', onClick: () => onOpenSection('budgets') },
     { key: 'recurring', icon: 'repeat', title: getText(lang, 'recurring'), rightText: `${data.recurringRules.length}`, kw: 'recurring schedule yearly ပုံမှန်', onClick: () => onOpenSection('recurring') },
     { key: 'debts', icon: 'payments', title: getText(lang, 'debts'), rightText: `${data.debts.length}`, kw: 'debt payable receivable အကြွေး', onClick: () => onOpenSection('debts') },
@@ -196,7 +220,7 @@ export const SettingsView: React.FC<{
     { key: 'tags', icon: 'label', title: getText(lang, 'tags'), rightText: `${data.tags.length}`, kw: 'tag label', onClick: () => onOpenSection('tags') },
     { key: 'forecast', icon: 'trending_up', title: getText(lang, 'forecast'), rightText: lang === 'en' ? '6 mo' : '၆ လ', kw: 'forecast net worth ခန့်မှန်း', onClick: () => onOpenSection('forecast') },
     { key: 'receipt', icon: 'document_scanner', title: getText(lang, 'receiptScan'), rightText: '', kw: 'receipt scan ocr ပြေစာ', onClick: onOpenReceiptScan },
-  ].filter((r) => matches(r.title, r.kw));
+  ].filter((r) => matches(r.title, r.subtitle || '', r.kw));
 
   const showSyncGroup = matches(getText(lang, 'groupSync'), 'sync supabase cloud backup login account finance_web_v1', authSession?.user.email || '');
   const showSecurityGroup = matches(getText(lang, 'groupSecurity'), getText(lang, 'pinEnable'), getText(lang, 'pinChange'), 'pin lock security သော့');
@@ -242,10 +266,14 @@ export const SettingsView: React.FC<{
               size={52}
               roundedClass="rounded-2xl"
             />
-            <div className="min-w-0">
-              <div className="text-base font-bold text-[#F1F5F9] truncate">{profileName}</div>
-              <div className="text-xs text-cyan-300/90 mt-0.5 truncate">
-                {getText(lang, 'profileTitle')} · {lang === 'en' ? 'Tap to edit' : 'ပြင်ဆင်ရန် နှိပ်ပါ'}
+            <div className="min-w-0 flex-1">
+              <div className="text-base font-bold text-[#F1F5F9] leading-snug break-words">{profileName}</div>
+              <div className="text-xs text-cyan-300/90 mt-1 flex flex-wrap items-center gap-1.5">
+                <span>{getText(lang, 'profileTitle')}</span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-cyan-400/15 border border-cyan-400/30 text-[11px] font-semibold text-cyan-200 whitespace-nowrap">
+                  <MSym name="auto_awesome" size={12} />
+                  {lang === 'en' ? 'Change Avatar' : 'Avatar ပြောင်းရန်'}
+                </span>
               </div>
             </div>
           </div>
@@ -291,6 +319,15 @@ export const SettingsView: React.FC<{
               onClick={() => setThemeSheetOpen(true)}
             />
           )}
+          {showAppIcon && (
+            <MenuRow
+              icon="apps"
+              title={lang === 'en' ? 'App icon' : 'App icon / အိုင်ကွန်'}
+              subtitle={lang === 'en' ? 'Home screen icon & live badge' : 'Home screen အိုင်ကွန်နှင့် badge ရွေးချယ်ရန်'}
+              rightText={currentAppIconName}
+              onClick={() => setIconSheetOpen(true)}
+            />
+          )}
           {showPwa && !isInstalled && isInstallable && (
             <MenuRow
               icon="install_mobile"
@@ -321,8 +358,8 @@ export const SettingsView: React.FC<{
           )}
           {showPwa && isInstalled && (
             <div className="px-4 py-3.5 flex items-center gap-3">
-              <div className="h-9 w-9 rounded-xl bg-emerald-400/10 text-emerald-300 flex items-center justify-center shrink-0">
-                <MSym name="check_circle" size={20} filled />
+              <div className="h-10 w-10 rounded-2xl bg-emerald-400/16 text-emerald-300 flex items-center justify-center shrink-0">
+                <MSym name="check_circle" size={22} filled />
               </div>
               <div className="text-sm font-medium text-[#E8EFF8]">{getText(lang, 'pwaInstalled')}</div>
             </div>
@@ -337,7 +374,14 @@ export const SettingsView: React.FC<{
         <h2 className="text-xs font-semibold text-[#9BB0C9] px-2 mb-2">{getText(lang, 'groupFinance')}</h2>
         <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 divide-y divide-slate-400/10 overflow-hidden">
           {financeRows.map((row) => (
-            <MenuRow key={row.key} icon={row.icon} title={row.title} rightText={row.rightText || undefined} onClick={row.onClick} />
+            <MenuRow
+              key={row.key}
+              icon={row.icon}
+              title={row.title}
+              subtitle={row.subtitle}
+              rightText={row.rightText || undefined}
+              onClick={row.onClick}
+            />
           ))}
         </div>
       </section>
@@ -350,7 +394,7 @@ export const SettingsView: React.FC<{
         <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-4 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className={`h-10 w-10 rounded-xl flex items-center justify-center shrink-0 ${isOnline ? 'bg-cyan-400/15 text-cyan-300' : 'bg-amber-500/15 text-amber-300'}`}>
+              <div className={`h-10 w-10 rounded-2xl flex items-center justify-center shrink-0 ${isOnline ? 'm3-tonal-chip' : 'bg-amber-500/16 text-amber-300'}`}>
                 <MSym name={isOnline ? 'cloud_sync' : 'cloud_off'} size={22} />
               </div>
               <div className="min-w-0">
@@ -619,8 +663,8 @@ export const SettingsView: React.FC<{
         <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 divide-y divide-slate-400/10 overflow-hidden">
           <div className="px-4 py-3.5 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="h-9 w-9 rounded-xl bg-cyan-400/10 text-cyan-300 flex items-center justify-center shrink-0">
-                <MSym name="date_range" size={20} />
+              <div className="m3-tonal-chip h-10 w-10 rounded-2xl flex items-center justify-center shrink-0">
+                <MSym name="date_range" size={22} />
               </div>
               <div className="min-w-0">
                 <div className="text-sm font-medium text-[#E8EFF8]">{getText(lang, 'salaryPeriodToggle')}</div>
@@ -631,12 +675,26 @@ export const SettingsView: React.FC<{
                 </div>
               </div>
             </div>
-            <input
-              type="checkbox"
-              checked={data.settings.useSalaryPeriod}
-              onChange={(e) => updateSettings({ useSalaryPeriod: e.target.checked })}
-              className="h-5 w-5 accent-cyan-400 shrink-0"
-            />
+            <button
+              type="button"
+              role="switch"
+              aria-checked={data.settings.useSalaryPeriod}
+              aria-label={getText(lang, 'salaryPeriodToggle')}
+              onClick={() => updateSettings({ useSalaryPeriod: !data.settings.useSalaryPeriod })}
+              className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70 ${
+                data.settings.useSalaryPeriod
+                  ? 'bg-cyan-400 border-cyan-300 shadow-[0_0_12px_rgba(34,211,238,0.4)]'
+                  : 'bg-[#192844] border-slate-400/25'
+              }`}
+            >
+              <span
+                className={`inline-block h-5 w-5 transform rounded-full transition-transform duration-200 shadow-sm ${
+                  data.settings.useSalaryPeriod
+                    ? 'translate-x-6 bg-[#061220]'
+                    : 'translate-x-1 bg-slate-300'
+                }`}
+              />
+            </button>
           </div>
           <MenuRow
             icon="calendar_month"
@@ -669,11 +727,16 @@ export const SettingsView: React.FC<{
             </button>
             <button
               type="button"
+              disabled={demoItemCount > 0}
               onClick={loadDemoData}
-              className="min-h-[46px] px-3.5 rounded-2xl bg-cyan-400/12 border border-cyan-400/30 text-cyan-200 hover:bg-cyan-400/20 transition-colors flex items-center justify-center gap-2 text-xs font-semibold min-w-0"
+              className="min-h-[46px] px-3.5 rounded-2xl bg-cyan-400/12 border border-cyan-400/30 text-cyan-200 hover:bg-cyan-400/20 transition-colors flex items-center justify-center gap-2 text-xs font-semibold min-w-0 disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              <MSym name="playlist_add" size={18} className="shrink-0" />
-              <span className="truncate">{getText(lang, 'loadDemoData')}</span>
+              <MSym name={demoItemCount > 0 ? 'check_circle' : 'playlist_add'} size={18} className="shrink-0" />
+              <span className="truncate">
+                {demoItemCount > 0
+                  ? lang === 'en' ? 'Demo already loaded' : 'Demo ထည့်သွင်းပြီးသား'
+                  : getText(lang, 'loadDemoData')}
+              </span>
             </button>
           </div>
         </div>
@@ -682,8 +745,8 @@ export const SettingsView: React.FC<{
 
       {/* About card */}
       <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 px-4 py-3.5 flex items-center gap-3">
-        <div className="h-9 w-9 rounded-xl bg-slate-400/10 text-slate-300 flex items-center justify-center shrink-0">
-          <MSym name="info" size={20} />
+        <div className="m3-tonal-chip h-10 w-10 rounded-2xl flex items-center justify-center shrink-0">
+          <MSym name="info" size={22} filled />
         </div>
         <div>
           <div className="text-sm font-medium text-[#E8EFF8]">ငွေစာရင်း Finance</div>
@@ -728,6 +791,12 @@ export const SettingsView: React.FC<{
         currentThemeId={currentThemeId}
         lang={lang}
         onSelectTheme={(id) => updateSettings({ themeId: id })}
+      />
+
+      {/* PWA App Icon Chooser Bottom Sheet */}
+      <AppIconPickerSheet
+        open={iconSheetOpen}
+        onClose={() => setIconSheetOpen(false)}
       />
 
       {/* Salary Day Picker Sheet */}

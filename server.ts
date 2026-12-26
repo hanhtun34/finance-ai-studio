@@ -329,7 +329,7 @@ async function startServer() {
   // 1. Gemini Receipt Scanner (server-side vision -> structured JSON, BLOCK_NONE preserved)
   app.post('/api/gemini/scan-receipt', async (req: Request, res: Response) => {
     try {
-      const { imageBase64, mimeType, categories, customApiKey } = req.body ?? {};
+      const { imageBase64, mimeType, categories, wallets, profileName, customApiKey } = req.body ?? {};
       if (typeof imageBase64 !== 'string' || !imageBase64.trim()) {
         res.status(400).json({ error: 'Receipt image is required.' });
         return;
@@ -349,7 +349,13 @@ async function startServer() {
 
       const categoryList = Array.isArray(categories)
         ? categories.filter((c): c is string => typeof c === 'string').slice(0, 40).join(', ')
-        : 'အစားအသောက်, သယ်ယူပို့ဆောင်ရေး, ဈေးဝယ်, အိမ်လခနှင့်ဘေလ်, ကျန်းမာရေး, ပညာရေး, ဖျော်ဖြေရေး, အထွေထွေ';
+        : 'အစားအသောက်, သယ်ယူပို့ဆောင်ရေး, ဈေးဝယ်, အိမ်လခနှင့်ဘေလ်, ကျန်းမာရေး, ပညာရေး, ဖျော်ဖြေရေး, အကြွေးဆပ်ခြင်း, ငွေချေးပေးခြင်း, အထွေထွေ';
+
+      const walletList = Array.isArray(wallets)
+        ? wallets.filter((w): w is string => typeof w === 'string' && w.trim().length > 0).slice(0, 20).join(', ')
+        : 'ငွေသား, KPay, Wave, ဘဏ်';
+
+      const ownerHint = typeof profileName === 'string' && profileName.trim() ? profileName.trim() : '';
 
       const todayStr = new Date().toISOString().slice(0, 10);
       const ai = getGeminiClient(customApiKey);
@@ -362,14 +368,25 @@ async function startServer() {
             parts: [
               { inlineData: { mimeType: cleanMime, data: cleanBase64 } },
               {
-                text: `Extract Myanmar/English receipt details as JSON. Today is ${todayStr}. Pick the closest categoryHint from: ${categoryList}. Write a concise note summarizing the purchase. Prefer total paid in Myanmar Kyat. If a purchase time is printed on the receipt (12h/24h, AM/PM, or Myanmar digits/words like နံနက်/နေ့လယ်/ညနေ/ည), convert it to 24-hour "HH:MM" in the "time" field. If no time is visible or it is unreadable, set "time" to null — never guess or invent a time.`,
+                text: `Extract Myanmar/English receipt or payment transfer screenshot details as JSON. Today is ${todayStr}.${ownerHint ? ` The user's own account name is "${ownerHint}".` : ''}
+1) Pick the closest categoryHint from: ${categoryList}.
+2) Wallet auto-detect ("walletHint"): carefully inspect the app logo, header branding, colors, and text on the receipt/screenshot (e.g., KBZPay/KPay, WavePay/Wave Money, AYA Pay, CB Pay, UABPay, Yoma, MAB, A+ Bank, Cash/ငွေသား). Return the closest match from: ${walletList} — OR if a specific provider name (like "KBZPay", "WavePay", "AYA Pay", "CB Pay", "UABPay") is clearly shown on the receipt even if not in the list, return that exact provider name. Only set "walletHint" to null if no payment provider or bank is visible at all.
+3) Direction ("direction"): look for explicit signs or transfer wording.
+   - If transferring between the user's own accounts/wallets (e.g., KBZPay to Wave/Bank, or recipient name/phone matches "${ownerHint || 'own account'}"), set "direction" to "transfer" and set destination wallet in "toWalletHint" (from ${walletList}, else null).
+   - If negative amount (e.g., "-100,000"), "Transfer To", "Paid To", "Payment", "Paid", "Payment Successful", "Cash Out", "Sent To", "ပေးချေပြီး", or "လွှဲပေး", set "direction" to "expense".
+   - If positive amount (e.g., "+100,000"), "Received From", "Transfer From", "Cash In", "Refund", or "လက်ခံရရှိ", set "direction" to "income".
+   - If unclear, set "direction" to null.
+4) Counterparty & details: extract the recipient/sender person or merchant name into "counterparty" (null if none), any masked/partial phone number (e.g., "******2592") into "phoneMasked" (null if none), and Transaction No / Ref ID into "transactionNo" (null if none).
+5) Suggested debt type ("suggestedDebtType"): if the note/text suggests repaying a debt or lending money, set "payable" (you paid someone) or "receivable" (someone paid you back), otherwise null.
+6) Write a concise "note" summarizing the purchase/transfer (keep any memo/remarks like "Payment Thanks"). Prefer total paid/received in Myanmar Kyat as positive number in "amount".
+7) If a time is printed (12h/24h, AM/PM, or Myanmar digits/words like နံနက်/နေ့လယ်/ညနေ/ည), convert to 24-hour "HH:MM" in "time"; else null.`,
               },
             ],
           },
         ],
         config: {
           systemInstruction:
-            'You are an accurate receipt OCR parser for a personal finance app. Never invent items, fake totals, or guessed times.',
+            'You are an accurate receipt and Myanmar payment transfer screenshot OCR parser for a personal finance app. Extract exact amounts, signs, counterparty names, masked phone numbers, transaction IDs, and wallets without guessing or inventing missing fields.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -379,6 +396,13 @@ async function startServer() {
               time: { type: Type.STRING, nullable: true },
               merchant: { type: Type.STRING },
               categoryHint: { type: Type.STRING },
+              walletHint: { type: Type.STRING, nullable: true },
+              toWalletHint: { type: Type.STRING, nullable: true },
+              direction: { type: Type.STRING, nullable: true },
+              counterparty: { type: Type.STRING, nullable: true },
+              phoneMasked: { type: Type.STRING, nullable: true },
+              transactionNo: { type: Type.STRING, nullable: true },
+              suggestedDebtType: { type: Type.STRING, nullable: true },
               note: { type: Type.STRING },
               items: {
                 type: Type.ARRAY,
@@ -407,6 +431,26 @@ async function startServer() {
 
       const parsed = JSON.parse(rawText) as Record<string, unknown>;
       parsed.time = parseReceiptTime(parsed.time);
+      parsed.amount = typeof parsed.amount === 'number' ? Math.abs(parsed.amount) : 0;
+      const strOrNull = (v: unknown): string | null =>
+        typeof v === 'string' && v.trim() && v.trim().toLowerCase() !== 'null' ? v.trim() : null;
+      parsed.walletHint = strOrNull(parsed.walletHint);
+      parsed.toWalletHint = strOrNull(parsed.toWalletHint);
+      parsed.counterparty = strOrNull(parsed.counterparty);
+      parsed.phoneMasked = strOrNull(parsed.phoneMasked);
+      parsed.transactionNo = strOrNull(parsed.transactionNo);
+      const rawDir = strOrNull(parsed.direction)?.toLowerCase();
+      parsed.direction =
+        rawDir === 'transfer' || rawDir === 'self' || rawDir === 'self_transfer'
+          ? 'transfer'
+          : rawDir === 'income' || rawDir === 'in' || rawDir === 'received' || rawDir === 'refund'
+          ? 'income'
+          : rawDir === 'expense' || rawDir === 'out' || rawDir === 'sent' || rawDir === 'paid'
+          ? 'expense'
+          : null;
+      const rawDebtType = strOrNull(parsed.suggestedDebtType)?.toLowerCase();
+      parsed.suggestedDebtType =
+        rawDebtType === 'payable' || rawDebtType === 'receivable' ? rawDebtType : null;
       res.json({ result: parsed });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -646,10 +690,38 @@ Suggest 0 to 3 relevant quick actions as structured JSON.`;
         reason: typeof parsed.reason === 'string' && parsed.reason ? parsed.reason : reason,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const low = msg.toLowerCase();
+      const lang: 'my' | 'en' = req.body?.language === 'en' ? 'en' : 'my';
       console.error('Oversight AI reviewer error:', err);
+      if (msg === 'GEMINI_API_KEY_MISSING') {
+        res.status(503).json({
+          code: 'API_KEY_MISSING',
+          verdict: 'block',
+          reason:
+            lang === 'en'
+              ? 'GEMINI_API_KEY is not configured — add a key in Settings or Nova Key Drawer.'
+              : 'AI API Key မရှိသေးပါ — Server Secret သို့မဟုတ် Nova Key Drawer တွင် Key ထည့်ပါ။',
+        });
+        return;
+      }
+      if (msg.includes('429') || low.includes('quota') || low.includes('rate_limit')) {
+        res.status(429).json({
+          code: 'RATE_LIMIT',
+          verdict: 'block',
+          reason:
+            lang === 'en'
+              ? 'AI quota reached — rule-based fallback applied.'
+              : 'AI အသုံးပြုခွင့် ကန့်သတ်ချက် ပြည့်နေပါသည်။',
+        });
+        return;
+      }
       res.status(502).json({
         verdict: 'block',
-        reason: 'AI reviewer unavailable for ambiguous call.',
+        reason:
+          lang === 'en'
+            ? 'AI reviewer temporarily unavailable for ambiguous call.'
+            : 'AI စစ်ဆေးသူ ယာယီချိတ်ဆက်မရပါ။',
       });
     }
   });

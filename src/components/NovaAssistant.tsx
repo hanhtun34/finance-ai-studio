@@ -6,6 +6,9 @@ import { GeminiRotateError } from '../utils/apiKeys';
 import { TransactionPreset } from './TransactionFormSheet';
 import { ApiKeyDrawer } from './ApiKeyDrawer';
 import { MSym } from './MSym';
+import { AvatarDisplay } from './AvatarDisplay';
+import { SpaceIconSVG } from './SpaceIcons';
+import { NovaAvatar } from './NovaAvatar';
 import { getText } from '../i18n/translations';
 
 const FINANCE_CHIPS = {
@@ -62,9 +65,18 @@ export const NovaAssistant: React.FC<{
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (open && scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
+    if (!open) return;
+    const scrollToEnd = () => {
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      }
+    };
+    scrollToEnd();
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', scrollToEnd);
+    return () => {
+      vv?.removeEventListener('resize', scrollToEnd);
+    };
   }, [open, messages, loading]);
 
   const sendMessage = async (text: string) => {
@@ -240,17 +252,17 @@ export const NovaAssistant: React.FC<{
           type="button"
           onClick={() => setOpen(true)}
           aria-label="Open Nova Assistant"
-          className="fixed bottom-[126px] right-4 lg:bottom-5 lg:right-6 z-30 h-11 px-3.5 rounded-2xl bg-gradient-to-r from-[#0F2344] to-[#132C52] border border-cyan-400/45 text-cyan-100 shadow-xl shadow-cyan-950/50 backdrop-blur-md flex items-center gap-1.5 hover:border-cyan-300 active:scale-95 transition-all"
+          className="m3-tonal-chip m3-state-layer fixed bottom-[calc(var(--bottom-nav-h)+var(--action-bar-h)+var(--safe-b)+10px)] right-4 lg:bottom-5 lg:right-6 z-40 h-11 pl-2 pr-3.5 rounded-full shadow-lg shadow-black/40 border border-cyan-400/35 backdrop-blur-md flex items-center gap-2"
         >
-          <MSym name="smart_toy" size={19} className="text-cyan-300" />
-          <span className="text-xs font-bold whitespace-nowrap">{getText(lang, 'novaTitle')}</span>
+          <NovaAvatar size={30} thinking={loading} />
+          <span className="text-xs font-semibold whitespace-nowrap">{getText(lang, 'novaTitle')}</span>
         </button>
       )}
 
       {/* Space-Style Nova Popup */}
       {open && (
         <div
-          className="fixed inset-x-3 bottom-[122px] sm:inset-x-auto sm:right-6 sm:bottom-6 z-50 sm:w-[410px] h-[68vh] max-h-[600px] flex flex-col rounded-[28px] bg-[#0B1528] border border-cyan-400/35 shadow-2xl shadow-black/70 overflow-hidden animate-sheet-up"
+          className="nova-dialog fixed sm:inset-x-auto sm:right-6 sm:bottom-[calc(var(--bottom-nav-h)+var(--action-bar-h)+var(--safe-b)+12px)] lg:bottom-20 z-50 sm:w-[410px] sm:h-[68vh] sm:max-h-[600px] flex flex-col rounded-[28px] bg-[#0B1528] border border-cyan-400/35 shadow-2xl shadow-black/70 overflow-hidden animate-sheet-up"
           role="dialog"
           aria-label="Nova Assistant"
         >
@@ -258,13 +270,13 @@ export const NovaAssistant: React.FC<{
           <div className="px-4 py-3 border-b border-slate-400/15 bg-gradient-to-r from-[#10213E] via-[#0F1E37] to-[#0B192E] shrink-0 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="h-9 w-9 rounded-xl bg-cyan-400/15 border border-cyan-400/35 text-cyan-300 flex items-center justify-center shrink-0">
-                  <MSym name="smart_toy" size={21} />
+                <div className="h-10 w-10 rounded-2xl bg-[#08172B] border border-cyan-400/35 flex items-center justify-center shrink-0">
+                  <NovaAvatar size={34} thinking={loading} />
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <span className="text-sm font-bold text-[#F1F5F9]">{getText(lang, 'novaTitle')}</span>
-                    <MSym name="verified_user" size={14} className="text-cyan-300" />
+                    <MSym name="verified_user" size={14} filled className="text-cyan-300" />
                   </div>
                   <div className="text-[10px] text-[#9BB0C9] truncate">
                     {mode === 'finance' ? getText(lang, 'novaFinanceSub') : getText(lang, 'novaGeneralSub')}
@@ -295,25 +307,25 @@ export const NovaAssistant: React.FC<{
             </div>
 
             {/* Mode Toggle: Finance / General */}
-            <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#071020] border border-slate-400/12">
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-full bg-[#071020]">
               <button
                 type="button"
                 onClick={() => setMode('finance')}
-                className={`min-h-[34px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
-                  mode === 'finance' ? 'bg-cyan-400 text-[#061220]' : 'text-[#9BB0C9] hover:text-white'
+                className={`m3-state-layer min-h-[34px] rounded-full text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                  mode === 'finance' ? 'bg-[var(--m3-secondary-container)] text-[var(--m3-on-secondary-container)]' : 'text-[var(--m3-on-surface-variant)] hover:text-white'
                 }`}
               >
-                <MSym name="account_balance_wallet" size={15} />
+                <MSym name="account_balance_wallet" size={16} filled={mode === 'finance'} />
                 {getText(lang, 'novaFinanceMode')}
               </button>
               <button
                 type="button"
                 onClick={() => setMode('general')}
-                className={`min-h-[34px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
-                  mode === 'general' ? 'bg-cyan-400/20 border border-cyan-400/40 text-cyan-100' : 'text-[#9BB0C9] hover:text-white'
+                className={`m3-state-layer min-h-[34px] rounded-full text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                  mode === 'general' ? 'bg-[var(--m3-secondary-container)] text-[var(--m3-on-secondary-container)]' : 'text-[var(--m3-on-surface-variant)] hover:text-white'
                 }`}
               >
-                <MSym name="chat_bubble" size={15} />
+                <MSym name="chat_bubble" size={16} filled={mode === 'general'} />
                 {getText(lang, 'novaGeneralMode')}
               </button>
             </div>
@@ -340,17 +352,50 @@ export const NovaAssistant: React.FC<{
           )}
 
           {/* Chat Area */}
-          <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-3">
+          <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto overscroll-contain touch-pan-y p-4 space-y-3">
             {visibleMessages.length === 0 && !loading && (
               <div className="space-y-3 pt-1">
-                <div className="rounded-2xl bg-[#13223D] border border-slate-400/12 p-3.5 text-xs text-[#CBD5E1] leading-relaxed">
-                  {mode === 'finance'
-                    ? lang === 'en'
-                      ? 'Finance mode uses server-computed exact figures from your snapshot.'
-                      : 'ဘဏ္ဍာရေးမုဒ်တွင် Server မှ အတိအကျ တွက်ချက်ထားသော ကိန်းဂဏန်းများကိုသာ ကိုးကားဖြေဆိုပါမည်။'
-                    : lang === 'en'
-                    ? 'General mode sends zero financial data — just a clean general assistant.'
-                    : 'အထွေထွေမုဒ်တွင် ဘဏ္ဍာရေးဒေတာ လုံးဝ မပေးပို့ဘဲ ရိုးရိုးစကားပြောဆိုနိုင်ပါသည်။'}
+                <div className="rounded-2xl bg-[#13223D] border border-slate-400/12 p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <AvatarDisplay
+                        avatarType={data.settings.avatarType}
+                        avatarIcon={data.settings.avatarIcon}
+                        avatarAnimatedId={data.settings.avatarAnimatedId}
+                        avatarPhotoDataUrl={data.settings.avatarPhotoDataUrl}
+                        avatarColor={data.settings.avatarColor}
+                        size={42}
+                        roundedClass="rounded-2xl"
+                        className="shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-[#F1F5F9] truncate">
+                          {lang === 'en'
+                            ? `Hi${data.settings.profileName?.trim() ? `, ${data.settings.profileName.trim()}` : ''}! I'm Nova.`
+                            : `မင်္ဂလာပါ${data.settings.profileName?.trim() ? ` ${data.settings.profileName.trim()}` : ''} · Nova ပါ`}
+                        </div>
+                        <div className="text-[11px] text-[#9BB0C9] truncate">
+                          {mode === 'finance'
+                            ? lang === 'en'
+                              ? 'Your space finance companion'
+                              : 'သင့်အာကာသ ဘဏ္ဍာရေးလက်ထောက်'
+                            : lang === 'en'
+                            ? 'Ask anything in general mode'
+                            : 'အထွေထွေ မေးမြန်းနိုင်ပါသည်'}
+                        </div>
+                      </div>
+                    </div>
+                    <SpaceIconSVG name="space_galaxy" size={22} className="text-cyan-300 shrink-0" />
+                  </div>
+                  <p className="text-xs text-[#CBD5E1] leading-relaxed">
+                    {mode === 'finance'
+                      ? lang === 'en'
+                        ? 'Finance mode uses server-computed exact figures from your snapshot.'
+                        : 'ဘဏ္ဍာရေးမုဒ်တွင် Server မှ အတိအကျ တွက်ချက်ထားသော ကိန်းဂဏန်းများကိုသာ ကိုးကားဖြေဆိုပါမည်။'
+                      : lang === 'en'
+                      ? 'General mode sends zero financial data — just a clean general assistant.'
+                      : 'အထွေထွေမုဒ်တွင် ဘဏ္ဍာရေးဒေတာ လုံးဝ မပေးပို့ဘဲ ရိုးရိုးစကားပြောဆိုနိုင်ပါသည်။'}
+                  </p>
                 </div>
 
                 {mode === 'finance' && lastServerBadge && (
@@ -406,9 +451,9 @@ export const NovaAssistant: React.FC<{
             ))}
 
             {loading && (
-              <div className="flex items-center gap-2 text-xs text-cyan-300 bg-[#152542] border border-slate-400/12 rounded-2xl px-3.5 py-2.5 w-fit">
-                <MSym name="progress_activity" size={16} className="animate-spin" />
-                {lang === 'en' ? 'Thinking...' : 'စဉ်းစားနေပါသည်...'}
+              <div className="flex items-center gap-2.5 text-xs text-cyan-200 bg-[#152542] border border-cyan-400/25 rounded-2xl px-3.5 py-2 w-fit">
+                <NovaAvatar size={26} thinking />
+                <span>{lang === 'en' ? 'Thinking...' : 'စဉ်းစားနေပါသည်...'}</span>
               </div>
             )}
           </div>
@@ -425,8 +470,13 @@ export const NovaAssistant: React.FC<{
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
+              onFocus={() => {
+                setTimeout(() => {
+                  if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+                }, 220);
+              }}
               placeholder={mode === 'finance' ? getText(lang, 'novaPlaceholderFin') : getText(lang, 'novaPlaceholderGen')}
-              className="flex-1 min-w-0 min-h-[42px] rounded-2xl bg-[#14233C] border border-slate-400/15 px-3.5 text-sm text-[#E8EFF8] focus:outline-none focus:border-cyan-400 placeholder:text-[#6C82A0]"
+              className="flex-1 min-w-0 min-h-[42px] rounded-2xl bg-[#14233C] border border-slate-400/15 px-3.5 text-[16px] sm:text-sm text-[#E8EFF8] focus:outline-none focus:border-cyan-400 placeholder:text-[#6C82A0]"
             />
             <button
               type="submit"

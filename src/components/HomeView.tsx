@@ -1,20 +1,34 @@
 import React, { useMemo, useState } from 'react';
-import { MainTab, SubSection, Transaction } from '../types';
+import { MainTab, SubSection, Transaction, TransactionTemplate } from '../types';
 import { useFinance } from '../context/FinanceContext';
-import { formatMoney, formatShortBurmeseDate, getAmountToneClass } from '../utils/format';
-import { DynamicIcon } from '../utils/icons';
+import { daysBetween, formatMoney, formatNumber, formatShortBurmeseDate, getAmountToneClass, todayDateStr } from '../utils/format';
+import { WalletIconChip } from '../utils/icons';
 import { PeriodSwitcher, TransactionRow } from './SharedFinance';
 import { AvatarDisplay } from './AvatarDisplay';
 import { ConfirmDialog, EmptyState } from './UI';
 import { MSym } from './MSym';
+import { SpaceIconSVG } from './SpaceIcons';
 import { getText } from '../i18n/translations';
 
 export const HomeView: React.FC<{
   onEditTx: (tx: Transaction) => void;
+  onDuplicateTx: (tx: Transaction) => void;
   onNavigate: (tab: MainTab, section?: SubSection) => void;
   onOpenReceiptScan: () => void;
   onOpenProfile: () => void;
-}> = ({ onEditTx, onNavigate, onOpenReceiptScan, onOpenProfile }) => {
+  onOpenQuickAdd: (initial?: { template?: TransactionTemplate }) => void;
+  onOpenBulkAdd: () => void;
+  onOpenTemplates: () => void;
+}> = ({
+  onEditTx,
+  onDuplicateTx,
+  onNavigate,
+  onOpenReceiptScan,
+  onOpenProfile,
+  onOpenQuickAdd,
+  onOpenBulkAdd,
+  onOpenTemplates,
+}) => {
   const {
     data,
     lang,
@@ -32,6 +46,9 @@ export const HomeView: React.FC<{
     demoItemCount,
     loadDemoData,
     deleteDemoData,
+    templates,
+    lastTransaction,
+    duplicateTransactionToday,
   } = useFinance();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -78,6 +95,14 @@ export const HomeView: React.FC<{
   );
 
   const overspentBudgets = budgetUsages.filter((b) => b.overspent);
+  const dueDebts = useMemo(() => {
+    const today = todayDateStr();
+    return data.debts
+      .filter((d) => !d.settled && d.amount - d.paidAmount > 0 && d.dueDate)
+      .map((d) => ({ debt: d, diff: daysBetween(today, d.dueDate) }))
+      .filter((x) => x.diff <= 3)
+      .sort((a, b) => a.diff - b.diff);
+  }, [data.debts]);
 
   return (
     <div className="space-y-5">
@@ -116,7 +141,8 @@ export const HomeView: React.FC<{
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder={getText(lang, 'searchHomePlaceholder')}
-            className="w-full min-w-0 bg-transparent text-sm text-[#E8EFF8] placeholder:text-[#6C82A0] focus:outline-none"
+            aria-label={getText(lang, 'searchHomePlaceholder')}
+            className="w-full min-w-0 bg-transparent text-sm text-[#E8EFF8] placeholder:text-[#8DA2BE] focus:outline-none"
           />
           {searchQuery && (
             <button
@@ -145,7 +171,12 @@ export const HomeView: React.FC<{
           ) : (
             <div className="divide-y divide-slate-400/10">
               {searchResults.map((tx) => (
-                <TransactionRow key={tx.id} tx={tx} onClick={() => onEditTx(tx)} />
+                <TransactionRow
+                  key={tx.id}
+                  tx={tx}
+                  onClick={() => onEditTx(tx)}
+                  onDuplicate={onDuplicateTx}
+                />
               ))}
             </div>
           )}
@@ -156,7 +187,7 @@ export const HomeView: React.FC<{
           <section className="rounded-[26px] bg-gradient-to-br from-[#122544] via-[#0F1C33] to-[#0B1629] border border-cyan-400/20 p-4 sm:p-6">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <div className="text-xs text-[#9BB0C9]">{getText(lang, 'totalWalletBalance')}</div>
+                <h1 className="text-xs font-medium text-[#CBD5E1]">{getText(lang, 'totalWalletBalance')}</h1>
                 <div className={`mt-1 text-2xl sm:text-4xl font-bold tabular-nums tracking-tight break-words ${getAmountToneClass(totalWalletBalance, 'text-[#F1F5F9]', 'text-[#CBD5E1]')}`}>
                   {fmtMoney(totalWalletBalance)}
                 </div>
@@ -164,9 +195,9 @@ export const HomeView: React.FC<{
               <button
                 type="button"
                 onClick={onOpenReceiptScan}
-                className="min-h-[40px] px-3 rounded-2xl bg-cyan-400/15 border border-cyan-400/30 text-cyan-200 text-xs font-semibold flex items-center gap-1.5 hover:bg-cyan-400/25 transition-colors whitespace-nowrap shrink-0"
+                className="m3-tonal-chip m3-state-layer min-h-[40px] px-3.5 rounded-full text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <MSym name="document_scanner" size={16} />
+                <MSym name="document_scanner" size={18} />
                 {getText(lang, 'receiptScan')}
               </button>
             </div>
@@ -178,7 +209,7 @@ export const HomeView: React.FC<{
                   <span className="truncate">{getText(lang, 'periodIncome')}</span>
                 </div>
                 <div className="mt-0.5 text-sm sm:text-lg font-semibold text-emerald-400 tabular-nums truncate">
-                  +{fmtMoney(periodIncome)}
+                  {Math.round(periodIncome) > 0 ? `+${fmtMoney(periodIncome)}` : fmtMoney(periodIncome)}
                 </div>
               </div>
               <div className="rounded-2xl bg-[#0B1426]/80 px-3 py-2.5 min-w-0">
@@ -187,7 +218,7 @@ export const HomeView: React.FC<{
                   <span className="truncate">{getText(lang, 'periodExpense')}</span>
                 </div>
                 <div className="mt-0.5 text-sm sm:text-lg font-semibold text-rose-400 tabular-nums truncate">
-                  -{fmtMoney(periodExpense)}
+                  {Math.round(periodExpense) > 0 ? `-${fmtMoney(periodExpense)}` : fmtMoney(periodExpense)}
                 </div>
               </div>
             </div>
@@ -220,9 +251,10 @@ export const HomeView: React.FC<{
                 {getText(lang, 'manage')} <MSym name="chevron_right" size={16} />
               </button>
             </div>
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+            {data.wallets.filter((w) => (walletBalances[w.id] ?? 0) < 0).map((w) => (<div key={'neg-' + w.id} role="alert" className="mb-2.5 rounded-2xl border border-amber-400/40 bg-amber-400/10 px-3 py-2.5 text-xs font-semibold text-amber-200">⚠ {w.name} လက်ကျန် အနှုတ်ဖြစ်နေပါသည် ({fmtMoney(walletBalances[w.id] ?? 0)}) — ကနဦးလက်ကျန် သို့မဟုတ် မှတ်တမ်းများ စစ်ဆေးပါ</div>))}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
               {data.wallets.map((w) => {
-                const bal = walletBalances[w.id] ?? 0;
+                const bal = walletBalances[w.id] ?? 0; const openingBal = w.openingBalance || 0; const netBal = bal - openingBal;
                 return (
                 <button
                   key={w.id}
@@ -230,22 +262,100 @@ export const HomeView: React.FC<{
                   onClick={() => onNavigate('settings', 'wallets')}
                   className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 px-3 py-3 text-left transition-colors min-w-0"
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <div
-                      className="h-8 w-8 rounded-xl flex items-center justify-center shrink-0"
-                      style={{ backgroundColor: `${w.color}20`, color: w.color }}
-                    >
-                      <DynamicIcon name={w.icon} size={17} />
-                    </div>
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <WalletIconChip wallet={w} sizeClass="h-10 w-10" roundedClass="rounded-2xl" iconSize={22} filled />
                     <span className="text-xs font-medium text-[#CBD5E1] truncate">{w.name}</span>
                   </div>
                   <div className={`mt-2 text-sm font-bold tabular-nums truncate ${getAmountToneClass(bal, 'text-emerald-400', 'text-[#CBD5E1]')}`}>
                     {fmtMoney(bal)}
+                </div>
+                <div className="mt-1 text-[11px] leading-snug text-[#CBD5E1] tabular-nums">ကနဦး {fmtMoney(openingBal)} {netBal >= 0 ? '+' : '−'} အသားတင် {fmtMoney(Math.abs(netBal))} = လက်ရှိ {fmtMoney(bal)} ✓</div>
+                {bal < 0 && <div className="mt-1 text-[11px] font-bold text-amber-300">⚠ လက်ကျန် အနှုတ်</div>}
+                <div>
                   </div>
                 </button>
                 );
               })}
             </div>
+          </section>
+
+          {/* Fast Entry Strip (Quick Add / Repeat Last / Bulk Add / Templates) */}
+          <section className="space-y-2">
+            <div className="grid grid-cols-4 gap-1.5">
+              <button
+                type="button"
+                onClick={() => onOpenQuickAdd()}
+                className="m3-state-layer min-h-[52px] px-1 rounded-2xl bg-[#0F1A2E] border border-cyan-400/25 hover:border-cyan-400/50 flex flex-col items-center justify-center gap-0.5 text-cyan-200"
+              >
+                <MSym name="bolt" size={18} filled />
+                <span className="text-[10.5px] font-semibold leading-tight truncate max-w-full">
+                  {lang === 'en' ? 'Quick' : 'အမြန်'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (lastTransaction) duplicateTransactionToday(lastTransaction.id);
+                  else onOpenQuickAdd();
+                }}
+                disabled={!lastTransaction}
+                className="m3-state-layer min-h-[52px] px-1 rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 disabled:opacity-45 flex flex-col items-center justify-center gap-0.5 text-[#CBD5E1]"
+              >
+                <MSym name="replay" size={18} />
+                <span className="text-[10.5px] font-medium leading-tight truncate max-w-full">
+                  {lang === 'en' ? 'Repeat' : 'ထပ်ထည့်'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenBulkAdd}
+                className="m3-state-layer min-h-[52px] px-1 rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 flex flex-col items-center justify-center gap-0.5 text-[#CBD5E1]"
+              >
+                <MSym name="playlist_add" size={19} />
+                <span className="text-[10.5px] font-medium leading-tight truncate max-w-full">
+                  {lang === 'en' ? 'Bulk' : 'စုပြုံ'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenTemplates}
+                className="m3-state-layer min-h-[52px] px-1 rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 flex flex-col items-center justify-center gap-0.5 text-[#CBD5E1]"
+              >
+                <MSym name="bookmarks" size={17} />
+                <span className="text-[10.5px] font-medium leading-tight truncate max-w-full">
+                  {lang === 'en' ? 'Templates' : 'Template'}
+                </span>
+              </button>
+            </div>
+
+            {templates.length > 0 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
+                {templates.slice(0, 10).map((tpl) => {
+                  const w = tpl.walletId ? data.wallets.find((x) => x.id === tpl.walletId) : undefined;
+                  const accent =
+                    tpl.type === 'income'
+                      ? 'bg-emerald-500/12 border-emerald-400/30 text-emerald-200'
+                      : tpl.type === 'transfer'
+                      ? 'bg-cyan-500/12 border-cyan-400/30 text-cyan-200'
+                      : 'bg-rose-500/12 border-rose-400/25 text-rose-100';
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => onOpenQuickAdd({ template: tpl })}
+                      className={`min-h-[32px] px-2.5 rounded-full border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${accent}`}
+                    >
+                      <MSym name="bolt" size={13} filled />
+                      <span>{tpl.name}</span>
+                      {tpl.amount ? (
+                        <span className="tabular-nums opacity-85">{formatNumber(tpl.amount)}</span>
+                      ) : null}
+                      {w ? <span className="opacity-70">{w.name}</span> : null}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </section>
 
           {/* Prominent Demo Data Banner (below balance/wallets; disappears when no demo data) */}
@@ -256,8 +366,8 @@ export const HomeView: React.FC<{
               aria-label={getText(lang, 'demoBannerTitle')}
             >
               <div className="flex items-start gap-2.5 min-w-0">
-                <div className="h-8 w-8 rounded-xl bg-amber-400/20 text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
-                  <MSym name="info" size={18} />
+                <div className="h-9 w-9 rounded-2xl bg-amber-400/18 text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
+                  <MSym name="info" size={20} filled />
                 </div>
                 <div className="min-w-0">
                   <div className="text-sm font-semibold text-amber-100 leading-snug">
@@ -287,9 +397,11 @@ export const HomeView: React.FC<{
               <button
                 type="button"
                 onClick={() => onNavigate('settings', 'budgets')}
-                className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 p-3.5 text-left transition-colors flex flex-col justify-between min-w-0"
+                className="m3-state-layer rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 p-3.5 text-left transition-colors flex flex-col justify-between min-w-0"
               >
-                <MSym name="pie_chart" size={20} className="text-cyan-300" />
+                <div className="h-10 w-10 rounded-2xl flex items-center justify-center bg-cyan-400/16 text-cyan-300">
+                  <MSym name="pie_chart" size={22} filled />
+                </div>
                 <div className="mt-2.5 min-w-0">
                   <div className="text-xs text-[#9BB0C9] truncate">{getText(lang, 'budgets')}</div>
                   <div className="text-sm font-semibold text-[#E8EFF8] tabular-nums mt-0.5 truncate">
@@ -301,9 +413,11 @@ export const HomeView: React.FC<{
               <button
                 type="button"
                 onClick={() => onNavigate('settings', 'savings')}
-                className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 p-3.5 text-left transition-colors flex flex-col justify-between min-w-0"
+                className="m3-state-layer rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 p-3.5 text-left transition-colors flex flex-col justify-between min-w-0"
               >
-                <MSym name="savings" size={20} className="text-emerald-400" />
+                <div className="h-10 w-10 rounded-2xl flex items-center justify-center bg-emerald-400/16 text-emerald-300">
+                  <MSym name="savings" size={22} filled />
+                </div>
                 <div className="mt-2.5 min-w-0">
                   <div className="text-xs text-[#9BB0C9] truncate">{getText(lang, 'savingsGoals')}</div>
                   <div className="text-sm font-semibold text-[#E8EFF8] tabular-nums mt-0.5 truncate">
@@ -314,22 +428,26 @@ export const HomeView: React.FC<{
               <button
                 type="button"
                 onClick={() => onNavigate('settings', 'debts')}
-                className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 p-3.5 text-left transition-colors flex flex-col justify-between min-w-0"
+                className="m3-state-layer rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 p-3.5 text-left transition-colors flex flex-col justify-between min-w-0"
               >
-                <MSym name="account_balance_wallet" size={20} className="text-amber-400" />
+                <div className="h-10 w-10 rounded-2xl flex items-center justify-center bg-amber-400/16 text-amber-300">
+                  <MSym name="account_balance_wallet" size={22} filled />
+                </div>
                 <div className="mt-2.5 min-w-0">
                   <div className="text-xs text-[#9BB0C9] truncate">{getText(lang, 'debtsShort')}</div>
                   <div className="text-xs font-semibold text-[#E8EFF8] tabular-nums mt-0.5 truncate">
-                    +{totalReceivable.toLocaleString()} / -{totalPayable.toLocaleString()}
+                    {Math.round(totalReceivable) > 0 ? `+${formatNumber(totalReceivable)}` : '0'} / {Math.round(totalPayable) > 0 ? `-${formatNumber(totalPayable)}` : '0'}
                   </div>
                 </div>
               </button>
               <button
                 type="button"
                 onClick={() => onNavigate('settings', 'forecast')}
-                className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 p-3.5 text-left transition-colors flex flex-col justify-between min-w-0"
+                className="m3-state-layer rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 p-3.5 text-left transition-colors flex flex-col justify-between min-w-0"
               >
-                <MSym name="trending_up" size={20} className="text-sky-300" />
+                <div className="h-10 w-10 rounded-2xl flex items-center justify-center bg-sky-400/16 text-sky-300">
+                  <MSym name="trending_up" size={22} filled />
+                </div>
                 <div className="mt-2.5 min-w-0">
                   <div className="text-xs text-[#9BB0C9] truncate">{getText(lang, 'forecast')}</div>
                   <div className="text-sm font-semibold text-cyan-300 mt-0.5 truncate">{getText(lang, 'viewDetails')}</div>
@@ -338,16 +456,49 @@ export const HomeView: React.FC<{
             </div>
           </div>
 
-          {/* 4. Alerts: Due recurring & Overspent budgets */}
-          {(dueRecurringRules.length > 0 || overspentBudgets.length > 0) && (
+          {/* 4. Alerts: Due recurring, Due/Overdue debts & Overspent budgets */}
+          {(dueRecurringRules.length > 0 || dueDebts.length > 0 || overspentBudgets.length > 0) && (
             <section className="space-y-2.5">
+              {dueDebts.map(({ debt, diff }) => {
+                const isOverdue = diff < 0;
+                const rem = Math.max(0, debt.amount - debt.paidAmount);
+                return (
+                  <button
+                    key={debt.id}
+                    type="button"
+                    onClick={() => onNavigate('settings', 'debts')}
+                    className={`w-full flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-left transition-colors ${
+                      isOverdue
+                        ? 'bg-rose-500/10 border-rose-400/35 hover:bg-rose-500/15'
+                        : 'bg-amber-500/10 border-amber-400/30 hover:bg-amber-500/15'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <MSym name="event_upcoming" size={22} filled className={isOverdue ? 'text-rose-400 shrink-0' : 'text-amber-300 shrink-0'} />
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-[#E8EFF8] truncate">
+                          {debt.person} · {debt.type === 'receivable' ? (lang === 'en' ? 'Receivable' : 'ရရန်') : (lang === 'en' ? 'Payable' : 'ပေးရန်')}
+                        </div>
+                        <div className={`text-xs tabular-nums truncate ${isOverdue ? 'text-rose-200/90' : 'text-amber-200/85'}`}>
+                          {isOverdue
+                            ? (lang === 'en' ? `Overdue ${Math.abs(diff)}d` : `${Math.abs(diff)} ရက် ကျော်လွန်`)
+                            : diff === 0
+                            ? (lang === 'en' ? 'Due today' : 'ယနေ့ နောက်ဆုံးရက်')
+                            : (lang === 'en' ? `Due in ${diff}d` : `${diff} ရက်အတွင်း`)} · {fmtMoney(rem)}
+                        </div>
+                      </div>
+                    </div>
+                    <MSym name="chevron_right" size={18} className="text-slate-300 shrink-0" />
+                  </button>
+                );
+              })}
               {dueRecurringRules.map((rule) => (
                 <div
                   key={rule.id}
                   className="flex items-center justify-between gap-3 rounded-2xl bg-amber-500/10 border border-amber-400/25 px-4 py-3"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <MSym name="repeat" size={20} className="text-amber-300 shrink-0" />
+                    <MSym name="repeat" size={22} className="text-amber-300 shrink-0" />
                     <div className="min-w-0">
                       <div className="text-sm font-medium text-[#E8EFF8] truncate">{rule.title}</div>
                       <div className="text-xs text-amber-200/80 tabular-nums truncate">
@@ -358,9 +509,9 @@ export const HomeView: React.FC<{
                   <button
                     type="button"
                     onClick={() => postRecurringRule(rule.id)}
-                    className="min-h-[38px] px-3 rounded-xl bg-amber-400 text-[#0B1220] text-xs font-semibold hover:bg-amber-300 flex items-center gap-1 whitespace-nowrap shrink-0"
+                    className="m3-state-layer min-h-[38px] px-3.5 rounded-full bg-amber-400 text-[#0B1220] text-xs font-semibold hover:bg-amber-300 flex items-center gap-1 whitespace-nowrap shrink-0"
                   >
-                    <MSym name="check_circle" size={16} />
+                    <MSym name="check_circle" size={16} filled />
                     {getText(lang, 'postNow')}
                   </button>
                 </div>
@@ -373,7 +524,7 @@ export const HomeView: React.FC<{
                   className="w-full flex items-center justify-between gap-3 rounded-2xl bg-rose-500/10 border border-rose-400/25 px-4 py-3 text-left hover:bg-rose-500/15 transition-colors"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <MSym name="warning" size={20} className="text-rose-400 shrink-0" />
+                    <MSym name="warning" size={22} filled className="text-rose-400 shrink-0" />
                     <div className="min-w-0">
                       <div className="text-sm font-medium text-[#E8EFF8] truncate">
                         {b.category.name} · {getText(lang, 'budgetOverspent')}
@@ -403,16 +554,21 @@ export const HomeView: React.FC<{
             </div>
             {recentTx.length === 0 ? (
               <EmptyState
-                icon={<MSym name="account_balance_wallet" size={24} />}
+                icon={<SpaceIconSVG name="space_moon" size={30} />}
                 title={getText(lang, 'noTransactionsTitle')}
                 description={getText(lang, 'noTransactionsDesc')}
-                actionLabel={getText(lang, 'loadDemoData')}
-                onAction={loadDemoData}
+                actionLabel={demoItemCount === 0 ? getText(lang, 'loadDemoData') : undefined}
+                onAction={demoItemCount === 0 ? loadDemoData : undefined}
               />
             ) : (
               <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 divide-y divide-slate-400/10 overflow-hidden">
                 {recentTx.map((tx) => (
-                  <TransactionRow key={tx.id} tx={tx} onClick={() => onEditTx(tx)} />
+                  <TransactionRow
+                    key={tx.id}
+                    tx={tx}
+                    onClick={() => onEditTx(tx)}
+                    onDuplicate={onDuplicateTx}
+                  />
                 ))}
               </div>
             )}

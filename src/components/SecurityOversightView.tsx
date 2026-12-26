@@ -11,6 +11,7 @@ export const SecurityOversightView: React.FC<{ onBack: () => void }> = ({ onBack
   const lang = data.settings.language || 'my';
   const mode = data.settings.oversightMode || 'enforce';
   const [modePickerOpen, setModePickerOpen] = useState(false);
+  const [testingAi, setTestingAi] = useState(false);
 
   const modeLabel = (m: OversightMode) =>
     m === 'enforce'
@@ -27,23 +28,29 @@ export const SecurityOversightView: React.FC<{ onBack: () => void }> = ({ onBack
       : getText(lang, 'oversightOffDesc');
 
   const handleTestRule = async (kind: 'safe' | 'blocked' | 'ambiguous') => {
-    if (kind === 'safe') {
-      await runOversightCheck({
-        action: 'export_csv',
-        summary: lang === 'en' ? 'Self-check: Safe CSV export' : 'စမ်းသပ်ချက်: လုံခြုံသော CSV ထုတ်ယူမှု',
-      });
-    } else if (kind === 'blocked') {
-      await runOversightCheck({
-        action: 'bulk_delete',
-        summary: lang === 'en' ? 'Self-check: Bulk delete protection' : 'စမ်းသပ်ချက်: အစုလိုက် ဖျက်ခြင်း တားဆီးမှု',
-      });
-    } else {
-      await runOversightCheck({
-        action: 'add_transaction',
-        amount: 25_000_000,
-        note: 'High-value transfer check',
-        summary: lang === 'en' ? 'Self-check: Ambiguous 25,000,000 Ks entry' : 'စမ်းသပ်ချက်: 25,000,000 ကျပ် ပမာဏကြီး စစ်ဆေးမှု',
-      });
+    try {
+      if (kind === 'safe') {
+        await runOversightCheck({
+          action: 'export_csv',
+          summary: lang === 'en' ? 'Self-check: Safe CSV export' : 'စမ်းသပ်ချက်: လုံခြုံသော CSV ထုတ်ယူမှု',
+        });
+      } else if (kind === 'blocked') {
+        await runOversightCheck({
+          action: 'bulk_delete',
+          summary: lang === 'en' ? 'Self-check: Bulk delete protection' : 'စမ်းသပ်ချက်: အစုလိုက် ဖျက်ခြင်း တားဆီးမှု',
+        });
+      } else {
+        if (testingAi) return;
+        setTestingAi(true);
+        await runOversightCheck({
+          action: 'add_transaction',
+          amount: 25_000_000,
+          note: 'High-value transfer check',
+          summary: lang === 'en' ? 'Self-check: Ambiguous 25,000,000 Ks entry' : 'စမ်းသပ်ချက်: 25,000,000 ကျပ် ပမာဏကြီး စစ်ဆေးမှု',
+        });
+      }
+    } finally {
+      if (kind === 'ambiguous') setTestingAi(false);
     }
   };
 
@@ -93,10 +100,13 @@ export const SecurityOversightView: React.FC<{ onBack: () => void }> = ({ onBack
           </button>
           <button
             type="button"
+            disabled={testingAi}
             onClick={() => handleTestRule('ambiguous')}
-            className="min-h-[34px] px-3 rounded-xl bg-amber-500/12 text-amber-200 text-xs font-medium hover:bg-amber-500/20"
+            className="min-h-[34px] px-3 rounded-xl bg-amber-500/12 text-amber-200 text-xs font-medium hover:bg-amber-500/20 disabled:opacity-60"
           >
-            {lang === 'en' ? 'Test AI Review' : 'AI စစ်ဆေးမှု စမ်းသပ်'}
+            {testingAi
+              ? lang === 'en' ? 'Checking AI...' : 'စစ်ဆေးနေသည်...'
+              : lang === 'en' ? 'Test AI Review' : 'AI စစ်ဆေးမှု စမ်းသပ်'}
           </button>
         </div>
       </section>

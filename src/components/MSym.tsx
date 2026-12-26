@@ -8,7 +8,7 @@ export const MSym: React.FC<{
   className?: string;
 }> = ({ name, size = 20, filled = false, className = '' }) => {
   const path =
-    (filled && MATERIAL_SYMBOL_FILLED_PATHS[name]) ||
+    (filled ? MATERIAL_SYMBOL_FILLED_PATHS[name] : null) ||
     MATERIAL_SYMBOL_PATHS[name] ||
     MATERIAL_SYMBOL_PATHS.account_balance_wallet;
 

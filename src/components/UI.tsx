@@ -30,9 +30,9 @@ export const BottomSheet: React.FC<{
       aria-modal="true"
       aria-label={title}
     >
-      <div className="absolute inset-0 bg-[#040914]/75 backdrop-blur-sm" onClick={onClose} />
+      <div className="absolute inset-0 bg-[#040914]/75 backdrop-blur-sm" style={{ backgroundColor: 'var(--bg-overlay, rgba(4, 9, 20, 0.80))', backdropFilter: 'blur(6px)', WebkitBackdropFilter: 'blur(6px)' }} onClick={onClose} />
       <div
-        className={`relative z-10 w-full ${maxWidthClass} max-h-[88vh] flex flex-col bg-[#101C32] border border-slate-400/20 rounded-t-[28px] sm:rounded-[28px] shadow-2xl shadow-black/50 animate-sheet-up`}
+        className={`relative z-10 w-full ${maxWidthClass} max-h-[88dvh] flex flex-col bg-[#101C32] border border-slate-400/20 rounded-t-[28px] sm:rounded-[28px] shadow-2xl shadow-black/50 animate-sheet-up`}
       >
         <div className="sm:hidden w-10 h-1 rounded-full bg-slate-500/50 mx-auto mt-3 shrink-0" />
         <div className="flex items-center justify-between px-5 pt-4 pb-3 border-b border-slate-400/12 shrink-0">
@@ -46,7 +46,7 @@ export const BottomSheet: React.FC<{
             <MSym name="close" size={20} />
           </button>
         </div>
-        <div className="overflow-y-auto px-5 py-4 pb-6 overscroll-contain">{children}</div>
+        <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 pb-6 overscroll-contain touch-pan-y">{children}</div>
       </div>
     </div>
   );
@@ -75,7 +75,7 @@ export const ConfirmDialog: React.FC<{
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 animate-fade-in" role="alertdialog" aria-modal="true">
-      <div className="absolute inset-0 bg-[#040914]/80 backdrop-blur-sm" onClick={onCancel} />
+      <div className="absolute inset-0 bg-[#040914]/80 backdrop-blur-sm" style={{ backgroundColor: 'var(--bg-overlay, rgba(4, 9, 20, 0.82))', backdropFilter: 'blur(6px)', WebkitBackdropFilter: 'blur(6px)' }} onClick={onCancel} />
       <div className="relative z-10 w-full max-w-sm rounded-[28px] bg-[#13213A] border border-slate-400/20 p-6 shadow-2xl animate-sheet-up">
         <div className="flex items-start gap-3">
           {danger && (
@@ -130,7 +130,7 @@ export const Snackbar: React.FC = () => {
     );
 
   return (
-    <div className="fixed bottom-[126px] lg:bottom-20 left-4 right-4 sm:left-auto sm:right-6 sm:max-w-md z-[70] animate-sheet-up pointer-events-none">
+    <div className="fixed top-4 left-3 right-3 sm:left-auto sm:right-4 sm:max-w-md z-[70] animate-sheet-up pointer-events-none">
       <div className="pointer-events-auto flex items-center justify-between gap-3 rounded-2xl bg-[#182947] border border-cyan-400/25 px-4 py-3 shadow-2xl shadow-black/50">
         <div className="flex items-center gap-2.5 min-w-0">
           {icon}
@@ -172,7 +172,7 @@ export const EmptyState: React.FC<{
   onAction?: () => void;
 }> = ({ icon, title, description, actionLabel, onAction }) => (
   <div className="flex flex-col items-center justify-center text-center py-10 px-5 rounded-[24px] bg-[#0F1A2E] border border-slate-400/12">
-    <div className="h-12 w-12 rounded-2xl bg-cyan-400/10 text-cyan-300 flex items-center justify-center mb-3">
+    <div className="m3-tonal-chip h-14 w-14 rounded-2xl flex items-center justify-center mb-3">
       {icon}
     </div>
     <h4 className="text-sm font-semibold text-[#E8EFF8]">{title}</h4>
@@ -196,7 +196,8 @@ export const FieldPickerButton: React.FC<{
   onClick: () => void;
   placeholder?: string;
   accentColor?: string;
-}> = ({ label, valueText, icon, onClick, placeholder, accentColor }) => {
+  rawIcon?: boolean;
+}> = ({ label, valueText, icon, onClick, placeholder, accentColor, rawIcon = false }) => {
   const { lang } = useFinance();
   return (
     <button
@@ -205,14 +206,17 @@ export const FieldPickerButton: React.FC<{
       className="w-full min-h-[56px] flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-[#16243D] border border-slate-400/15 hover:border-cyan-400/40 active:scale-[0.99] transition-all text-left"
     >
       <div className="flex items-center gap-3 min-w-0">
-        {icon && (
-          <div
-            className="h-9 w-9 rounded-xl flex items-center justify-center shrink-0 bg-slate-400/10"
-            style={accentColor ? { backgroundColor: `${accentColor}22`, color: accentColor } : undefined}
-          >
-            {icon}
-          </div>
-        )}
+        {icon &&
+          (rawIcon ? (
+            icon
+          ) : (
+            <div
+              className={`h-10 w-10 rounded-2xl flex items-center justify-center shrink-0 ${accentColor ? '' : 'm3-tonal-chip'}`}
+              style={accentColor ? { backgroundColor: `${accentColor}24`, color: accentColor } : undefined}
+            >
+              {icon}
+            </div>
+          ))}
         <div className="min-w-0">
           <div className="text-[11px] text-[#9BB0C9]">{label}</div>
           <div className={`text-sm font-medium truncate ${valueText ? 'text-[#E8EFF8]' : 'text-[#6C82A0]'}`}>

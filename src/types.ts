@@ -42,10 +42,45 @@ export interface Transaction {
   linkedRecurringId?: string;
   linkedDebtId?: string;
   linkedGoalId?: string;
+  txNo?: string;
+  source?: 'manual' | 'ai_scan' | 'reconcile' | 'debt';
   clientRequestId?: string;
   isDemo?: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TransactionTemplate {
+  id: string;
+  name: string;
+  type: TransactionType;
+  amount?: number; // Optional preset amount (Ks)
+  walletId?: string;
+  toWalletId?: string;
+  categoryId?: string;
+  note?: string;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EntryTypeMemory {
+  lastCategoryId?: string;
+  lastWalletId?: string;
+  lastToWalletId?: string;
+  categoryCounts?: Record<string, number>;
+  walletCounts?: Record<string, number>;
+  toWalletCounts?: Record<string, number>;
+}
+
+export interface EntryMemory {
+  byType: {
+    income?: EntryTypeMemory;
+    expense?: EntryTypeMemory;
+    transfer?: EntryTypeMemory;
+  };
+  recentNotes: string[];
+  updatedAt?: string;
 }
 
 export interface Budget {
@@ -91,6 +126,7 @@ export interface Debt {
   id: string;
   type: 'payable' | 'receivable'; // ပေးရန် / ရရန်
   person: string;
+  phone?: string;
   amount: number;
   paidAmount: number;
   dueDate: string; // YYYY-MM-DD
@@ -204,7 +240,56 @@ export interface OversightLogEntry {
 }
 
 export type AvatarType = 'icon' | 'animated' | 'photo';
-export type AnimatedAvatarId = 'coin' | 'wallet' | 'star' | 'wave';
+export type AnimatedAvatarId =
+  | 'coin'
+  | 'wallet'
+  | 'star'
+  | 'wave'
+  | 'astronaut'
+  | 'rocket'
+  | 'saturn'
+  | 'moon'
+  | 'space_star'
+  | 'comet'
+  | 'ufo'
+  | 'robot'
+  | 'galaxy'
+  | 'telescope'
+  | 'satellite'
+  | 'planet'
+  | 'neon_smile'
+  | 'minimal_robot'
+  | 'cool_glasses'
+  | 'cat'
+  | 'coin_buddy';
+
+export const ALL_ANIMATED_AVATAR_IDS: readonly AnimatedAvatarId[] = [
+  'coin',
+  'wallet',
+  'star',
+  'wave',
+  'astronaut',
+  'rocket',
+  'saturn',
+  'moon',
+  'space_star',
+  'comet',
+  'ufo',
+  'robot',
+  'galaxy',
+  'telescope',
+  'satellite',
+  'planet',
+  'neon_smile',
+  'minimal_robot',
+  'cool_glasses',
+  'cat',
+  'coin_buddy',
+] as const;
+
+export function isValidAnimatedAvatarId(value: unknown): value is AnimatedAvatarId {
+  return typeof value === 'string' && (ALL_ANIMATED_AVATAR_IDS as readonly string[]).includes(value);
+}
 
 export interface AppSettings {
   currencyLabel: string;
@@ -232,6 +317,8 @@ export interface AppSettings {
   avatarAnimatedId?: AnimatedAvatarId;
   avatarPhotoDataUrl?: string;
   avatarColor?: string;
+  appIconId?: string;
+  appBadgeEnabled?: boolean;
 }
 
 export interface AppDataState {
@@ -249,6 +336,8 @@ export interface AppDataState {
   syncQueue: SyncQueueItem[];
   oversightLog: OversightLogEntry[];
   settings: AppSettings;
+  templates?: TransactionTemplate[];
+  entryMemory?: EntryMemory;
   demoStatus?: 'none' | 'loaded' | 'cleared';
   demoCleared?: boolean;
   dismissedDemoIds?: string[];
@@ -278,6 +367,13 @@ export interface ReceiptScanResult {
   time?: string | null;
   merchant: string;
   categoryHint: string;
+  walletHint?: string | null;
+  toWalletHint?: string | null;
+  direction?: 'expense' | 'income' | 'transfer' | null;
+  counterparty?: string | null;
+  phoneMasked?: string | null;
+  transactionNo?: string | null;
+  suggestedDebtType?: 'payable' | 'receivable' | null;
   note: string;
   items: { name: string; price?: number }[];
   confidence: string;

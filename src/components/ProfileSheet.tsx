@@ -19,6 +19,29 @@ const ANIMATED_OPTIONS: Array<{ id: AnimatedAvatarId; my: string; en: string }> 
   { id: 'wave', my: 'လှိုင်း', en: 'Wave' },
 ];
 
+const SPACE_AVATAR_OPTIONS: Array<{ id: AnimatedAvatarId; my: string; en: string }> = [
+  { id: 'astronaut', my: 'အာကာသယာဉ်မှူး', en: 'Astronaut' },
+  { id: 'rocket', my: 'ဒုံးပျံ', en: 'Rocket' },
+  { id: 'saturn', my: 'စနေဂြိုဟ်', en: 'Saturn' },
+  { id: 'moon', my: 'လ', en: 'Moon' },
+  { id: 'space_star', my: 'ကြယ်ပွင့်', en: 'Star' },
+  { id: 'comet', my: 'ကြယ်တံခွန်', en: 'Comet' },
+  { id: 'ufo', my: 'အာကာသယာဉ်', en: 'UFO' },
+  { id: 'robot', my: 'စက်ရုပ်', en: 'Robot' },
+  { id: 'galaxy', my: 'ဂလက်ဆီ', en: 'Galaxy' },
+  { id: 'telescope', my: 'မှန်ပြောင်း', en: 'Telescope' },
+  { id: 'satellite', my: 'ဂြိုဟ်တု', en: 'Satellite' },
+  { id: 'planet', my: 'ဂြိုဟ်', en: 'Planet' },
+];
+
+const CHARACTER_AVATAR_OPTIONS: Array<{ id: AnimatedAvatarId; my: string; en: string }> = [
+  { id: 'neon_smile', my: 'Neon Smile', en: 'Neon Smile' },
+  { id: 'minimal_robot', my: 'Minimal Robot', en: 'Minimal Robot' },
+  { id: 'cool_glasses', my: 'Cool Glasses', en: 'Cool Glasses' },
+  { id: 'cat', my: 'ကြောင်လေး', en: 'Cat' },
+  { id: 'coin_buddy', my: 'Coin Buddy', en: 'Coin Buddy' },
+];
+
 async function cropAndCompressImage(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -140,7 +163,7 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
             </button>
           </div>
 
-          <div className="p-5 space-y-5 overflow-y-auto flex-1">
+          <div className="p-5 space-y-5 overflow-y-auto flex-1 min-h-0 overscroll-contain touch-pan-y">
             {/* Live preview */}
             <div className="flex flex-col items-center gap-2.5 py-2">
               <AvatarDisplay
@@ -208,31 +231,175 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
 
             {/* Mode Content */}
             {avatarType === 'animated' && (
-              <div className="grid grid-cols-2 gap-2.5">
-                {ANIMATED_OPTIONS.map((opt) => {
-                  const active = avatarAnimatedId === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setAvatarAnimatedId(opt.id)}
-                      className={`p-3 rounded-2xl border flex items-center gap-3 transition-colors ${
-                        active
-                          ? 'bg-cyan-500/15 border-cyan-400 text-cyan-100'
-                          : 'bg-[#16243D]/70 border-slate-700/50 text-slate-300 hover:bg-[#1D2E4D]'
-                      }`}
-                    >
-                      <AvatarDisplay
-                        avatarType="animated"
-                        avatarAnimatedId={opt.id}
-                        avatarColor={avatarColor}
-                        size={44}
-                        roundedClass="rounded-xl"
-                      />
-                      <span className="text-xs font-semibold truncate">{lang === 'en' ? opt.en : opt.my}</span>
-                    </button>
-                  );
-                })}
+              <div className="space-y-4">
+                {/* Reset to default / none */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAvatarType('icon');
+                    setAvatarIcon('account_balance_wallet');
+                    setAvatarColor('#22D3EE');
+                  }}
+                  className="w-full px-3.5 py-2.5 rounded-2xl bg-[#16243D]/60 border border-slate-700/50 hover:border-slate-500 flex items-center justify-between gap-3 text-left transition-colors"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <AvatarDisplay
+                      avatarType="icon"
+                      avatarIcon="account_balance_wallet"
+                      avatarColor="#22D3EE"
+                      size={32}
+                      roundedClass="rounded-xl"
+                      className="shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-200 truncate">
+                        {lang === 'en' ? 'None / Default Icon' : 'မူလအတိုင်း / မရွေးပါ'}
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {lang === 'en' ? 'Switch back to static wallet icon' : 'ရိုးရှင်းသော မူလအိုင်ကွန်သို့ ပြန်ပြောင်းမည်'}
+                      </div>
+                    </div>
+                  </div>
+                  <MSym name="restart_alt" size={18} className="text-slate-400 shrink-0" />
+                </button>
+
+                {/* Character Animated Avatars (Neon Smile, Minimal Robot, Cool Glasses, Cat, Coin Buddy) */}
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-semibold text-cyan-200">
+                      {lang === 'en' ? 'Character Avatars' : 'ဇာတ်ကောင် အဗတာ'}
+                    </span>
+                    <span className="text-[11px] text-slate-400 tabular-nums">
+                      {CHARACTER_AVATAR_OPTIONS.length}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+                    {CHARACTER_AVATAR_OPTIONS.map((opt) => {
+                      const active = avatarAnimatedId === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setAvatarAnimatedId(opt.id)}
+                          className={`relative p-2 rounded-2xl border flex flex-col items-center gap-1.5 min-w-0 transition-colors ${
+                            active
+                              ? 'bg-[var(--m3-secondary-container)]/35 border-cyan-400/75 text-cyan-100'
+                              : 'bg-[#16243D]/70 border-slate-700/50 text-slate-300 hover:bg-[#1D2E4D]'
+                          }`}
+                          aria-pressed={active}
+                        >
+                          {active && (
+                            <span className="absolute top-1 right-1 text-cyan-300">
+                              <MSym name="check_circle" size={14} filled />
+                            </span>
+                          )}
+                          <AvatarDisplay
+                            avatarType="animated"
+                            avatarAnimatedId={opt.id}
+                            avatarColor={avatarColor}
+                            size={44}
+                            roundedClass="rounded-xl"
+                          />
+                          <span className="text-[10px] leading-tight font-medium text-center w-full truncate">
+                            {lang === 'en' ? opt.en : opt.my}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Space Animated Avatars (12) */}
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-semibold text-cyan-200">
+                      {lang === 'en' ? 'Space Avatars' : 'အာကာသ အဗတာ'}
+                    </span>
+                    <span className="text-[11px] text-slate-400 tabular-nums">
+                      {SPACE_AVATAR_OPTIONS.length}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                    {SPACE_AVATAR_OPTIONS.map((opt) => {
+                      const active = avatarAnimatedId === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setAvatarAnimatedId(opt.id)}
+                          className={`relative p-2 rounded-2xl border flex flex-col items-center gap-1.5 min-w-0 transition-colors ${
+                            active
+                              ? 'bg-[var(--m3-secondary-container)]/35 border-cyan-400/75 text-cyan-100'
+                              : 'bg-[#16243D]/70 border-slate-700/50 text-slate-300 hover:bg-[#1D2E4D]'
+                          }`}
+                          aria-pressed={active}
+                        >
+                          {active && (
+                            <span className="absolute top-1 right-1 text-cyan-300">
+                              <MSym name="check_circle" size={14} filled />
+                            </span>
+                          )}
+                          <AvatarDisplay
+                            avatarType="animated"
+                            avatarAnimatedId={opt.id}
+                            avatarColor={avatarColor}
+                            size={44}
+                            roundedClass="rounded-xl"
+                          />
+                          <span className="text-[10px] sm:text-[11px] leading-tight font-medium text-center w-full truncate">
+                            {lang === 'en' ? opt.en : opt.my}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Classic Animated Avatars (4 existing) */}
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-semibold text-slate-300">
+                      {lang === 'en' ? 'Classic Avatars' : 'မူလ အဗတာ'}
+                    </span>
+                    <span className="text-[11px] text-slate-400 tabular-nums">
+                      {ANIMATED_OPTIONS.length}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {ANIMATED_OPTIONS.map((opt) => {
+                      const active = avatarAnimatedId === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setAvatarAnimatedId(opt.id)}
+                          className={`relative p-2.5 rounded-2xl border flex flex-col items-center gap-1.5 min-w-0 transition-colors ${
+                            active
+                              ? 'bg-[var(--m3-secondary-container)]/35 border-cyan-400/75 text-cyan-100'
+                              : 'bg-[#16243D]/70 border-slate-700/50 text-slate-300 hover:bg-[#1D2E4D]'
+                          }`}
+                          aria-pressed={active}
+                        >
+                          {active && (
+                            <span className="absolute top-1 right-1 text-cyan-300">
+                              <MSym name="check_circle" size={14} filled />
+                            </span>
+                          )}
+                          <AvatarDisplay
+                            avatarType="animated"
+                            avatarAnimatedId={opt.id}
+                            avatarColor={avatarColor}
+                            size={42}
+                            roundedClass="rounded-xl"
+                          />
+                          <span className="text-[11px] leading-tight font-semibold text-center w-full truncate">
+                            {lang === 'en' ? opt.en : opt.my}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             )}
 

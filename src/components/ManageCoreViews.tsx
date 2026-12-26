@@ -2,7 +2,7 @@ import React, { useRef, useState } from 'react';
 import { Category, Tag, Wallet } from '../types';
 import { useFinance } from '../context/FinanceContext';
 import { formatBurmeseDateTime, formatMoney, getAmountToneClass, safeParseNumber } from '../utils/format';
-import { DynamicIcon, PALETTE_COLORS } from '../utils/icons';
+import { DynamicIcon, PALETTE_COLORS, WalletIconChip } from '../utils/icons';
 import {
   exportTransactionsToCsv,
   parseCsvImport,
@@ -11,6 +11,7 @@ import {
 } from '../utils/importExport';
 import { BottomSheet, ConfirmDialog, EmptyState, FieldPickerButton } from './UI';
 import { IconPickerSheet } from './IconPickerSheet';
+import { getAnimatedWalletIconMeta, isAnimatedWalletIcon } from './AnimatedWalletIcons';
 import { MSym } from './MSym';
 import { getText } from '../i18n/translations';
 
@@ -49,7 +50,7 @@ const SectionHeader: React.FC<{
 
 // --- 1. Wallets Manager ---
 export const WalletsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
-  const { data, lang, walletBalances, totalWalletBalance, saveWallet, deleteWallet } = useFinance();
+  const { data, lang, walletBalances, totalWalletBalance, saveWallet, deleteWallet, reconcileWalletBalance } = useFinance();
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editing, setEditing] = useState<Wallet | null>(null);
   const [name, setName] = useState('');
@@ -59,6 +60,9 @@ export const WalletsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
   const [note, setNote] = useState('');
   const [pickerOpen, setPickerOpen] = useState<null | 'icon' | 'color'>(null);
   const [deleting, setDeleting] = useState<Wallet | null>(null);
+  const [adjustWallet, setAdjustWallet] = useState<Wallet | null>(null);
+  const [actualBalRaw, setActualBalRaw] = useState('');
+  const [adjustNote, setAdjustNote] = useState('');
   const [err, setErr] = useState<string | null>(null);
 
   const fmtMoney = (n: number) => formatMoney(n, lang);
@@ -118,9 +122,7 @@ export const WalletsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
           return (
           <div key={w.id} className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 p-4 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="h-11 w-11 rounded-2xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${w.color}22`, color: w.color }}>
-                <DynamicIcon name={w.icon} size={22} />
-              </div>
+              <WalletIconChip wallet={w} sizeClass="h-11 w-11" roundedClass="rounded-2xl" iconSize={22} filled />
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-[#E8EFF8] truncate">{w.name}</div>
                 <div className="text-xs text-[#9BB0C9] tabular-nums">
@@ -132,6 +134,20 @@ export const WalletsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
               </div>
             </div>
             <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setAdjustWallet(w);
+                  setActualBalRaw(String(Math.round(bal)));
+                  setAdjustNote('');
+                }}
+                aria-label={lang === 'en' ? 'Adjust balance' : 'လက်ကျန်ညှိရန်'}
+                title={lang === 'en' ? 'Adjust Balance' : 'လက်ကျန်ညှိရန်'}
+                className="min-h-[34px] px-2.5 rounded-xl bg-cyan-400/12 border border-cyan-400/25 text-cyan-200 text-[11px] font-semibold flex items-center gap-1 hover:bg-cyan-400/20"
+              >
+                <MSym name="tune" size={15} />
+                <span className="hidden sm:inline">{lang === 'en' ? 'Adjust' : 'လက်ကျန်ညှိ'}</span>
+              </button>
               <button type="button" onClick={() => openEdit(w)} aria-label={getText(lang, 'edit')} className="p-2 rounded-xl text-slate-300 hover:bg-slate-400/15">
                 <MSym name="edit" size={18} />
               </button>
@@ -154,7 +170,28 @@ export const WalletsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
             <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Opening Balance (Ks)' : 'ကနဦး လက်ကျန်ငွေ (ကျပ်)'}</label>
             <input type="number" inputMode="decimal" value={openingRaw} onChange={(e) => setOpeningRaw(e.target.value)} className="w-full bg-transparent text-lg font-semibold text-[#E8EFF8] tabular-nums mt-0.5 focus:outline-none" />
           </div>
-          <FieldPickerButton label={lang === 'en' ? 'Icon' : 'အိုင်ကွန်'} valueText={icon} accentColor={color} icon={<DynamicIcon name={icon} size={20} />} onClick={() => setPickerOpen('icon')} />
+          <FieldPickerButton
+            label={lang === 'en' ? 'Icon' : 'အိုင်ကွန်'}
+            valueText={
+              isAnimatedWalletIcon(icon)
+                ? (() => {
+                    const m = getAnimatedWalletIconMeta(icon);
+                    return m ? (lang === 'en' ? m.en : m.my) : icon;
+                  })()
+                : icon
+            }
+            accentColor={color}
+            icon={
+              <WalletIconChip
+                wallet={{ id: editing?.id, name: name || editing?.name, icon, color }}
+                sizeClass="h-7 w-7"
+                roundedClass="rounded-lg"
+                iconSize={18}
+                filled
+              />
+            }
+            onClick={() => setPickerOpen('icon')}
+          />
           <FieldPickerButton label={lang === 'en' ? 'Color' : 'အရောင်'} valueText={color} accentColor={color} icon={<span className="h-4 w-4 rounded-full" style={{ backgroundColor: color }} />} onClick={() => setPickerOpen('color')} />
           <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
             <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Note' : 'မှတ်ချက်'}</label>
@@ -171,6 +208,14 @@ export const WalletsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
         color={color}
         title={getText(lang, 'iconPickerTitle')}
         lang={lang}
+        showAnimatedWallets
+        defaultIcon={
+          editing?.id === 'w_cash'
+            ? 'payments'
+            : editing?.id === 'w_bank'
+            ? 'account_balance'
+            : 'account_balance_wallet'
+        }
         onSelect={(sym) => setIcon(sym)}
         onClose={() => setPickerOpen(null)}
       />
@@ -183,6 +228,64 @@ export const WalletsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
             </button>
           ))}
         </div>
+      </BottomSheet>
+
+      <BottomSheet
+        open={Boolean(adjustWallet)}
+        onClose={() => setAdjustWallet(null)}
+        title={lang === 'en' ? 'Adjust Balance' : 'လက်ကျန်ညှိရန် (Adjust Balance)'}
+      >
+        {adjustWallet && (() => {
+          const curBal = Math.round(walletBalances[adjustWallet.id] ?? 0);
+          const actualBal = Number.isFinite(Number(actualBalRaw)) && actualBalRaw.trim() !== '' ? Math.round(Number(actualBalRaw)) : curBal;
+          const diff = actualBal - curBal;
+          return (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                reconcileWalletBalance(adjustWallet.id, actualBal, adjustNote);
+                setAdjustWallet(null);
+              }}
+              className="space-y-3.5"
+            >
+              <div className="rounded-2xl bg-[#0B1426] border border-slate-400/12 px-4 py-3 flex items-center justify-between gap-2 text-xs">
+                <span className="text-[#9BB0C9]">{adjustWallet.name} · {lang === 'en' ? 'App Balance' : 'အက်ပ် လက်ကျန်'}</span>
+                <span className="font-bold text-[#E8EFF8] tabular-nums">{fmtMoney(curBal)}</span>
+              </div>
+              <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
+                <label className="text-[11px] text-[#9BB0C9]">
+                  {lang === 'en' ? 'Actual Real Balance (Ks)' : 'အပြင် လက်ကျန်အစစ် (ကျပ်)'}
+                </label>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  value={actualBalRaw}
+                  onChange={(e) => setActualBalRaw(e.target.value)}
+                  className="w-full bg-transparent text-xl font-bold text-[#E8EFF8] tabular-nums mt-0.5 focus:outline-none"
+                />
+              </div>
+              <div className="rounded-2xl bg-[#0B1426] border border-slate-400/12 px-4 py-2.5 flex items-center justify-between text-xs">
+                <span className="text-[#9BB0C9]">{lang === 'en' ? 'Adjustment Difference' : 'ကွာဟချက်'}</span>
+                <span className={`font-bold tabular-nums ${diff > 0 ? 'text-emerald-400' : diff < 0 ? 'text-rose-400' : 'text-[#9BB0C9]'}`}>
+                  {diff > 0 ? '+' : ''}{fmtMoney(diff)}
+                </span>
+              </div>
+              <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
+                <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Note (Optional)' : 'မှတ်ချက် (ထည့်နိုင်)'}</label>
+                <input
+                  type="text"
+                  value={adjustNote}
+                  onChange={(e) => setAdjustNote(e.target.value)}
+                  placeholder={lang === 'en' ? 'Cash count check' : 'လက်ကျန် စစ်ဆေးညှိနှိုင်းချက်'}
+                  className="w-full bg-transparent text-sm text-[#E8EFF8] mt-0.5 focus:outline-none"
+                />
+              </div>
+              <button type="submit" className="w-full min-h-[46px] rounded-2xl bg-cyan-400 text-[#061220] text-sm font-bold hover:bg-cyan-300">
+                {getText(lang, 'confirm')}
+              </button>
+            </form>
+          );
+        })()}
       </BottomSheet>
 
       <ConfirmDialog
@@ -239,11 +342,11 @@ export const CategoriesManager: React.FC<{ onBack: () => void }> = ({ onBack }) 
   return (
     <div>
       <SectionHeader title={getText(lang, 'categories')} onBack={onBack} actionLabel={getText(lang, 'add')} onAction={openNew} />
-      <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-[#0F1A2E] border border-slate-400/12 mb-4">
-        <button type="button" onClick={() => setTab('expense')} className={`min-h-[40px] rounded-xl text-xs font-semibold transition-colors ${tab === 'expense' ? 'bg-rose-500/20 text-rose-200' : 'text-[#9BB0C9]'}`}>
+      <div className="grid grid-cols-2 gap-1 p-1 rounded-full bg-[#0F1A2E] mb-4">
+        <button type="button" onClick={() => setTab('expense')} className={`m3-state-layer min-h-[40px] rounded-full text-xs font-semibold transition-colors ${tab === 'expense' ? 'bg-rose-500/20 text-rose-200' : 'text-[var(--m3-on-surface-variant)]'}`}>
           {getText(lang, 'expense')} ({data.categories.filter((c) => c.type === 'expense').length})
         </button>
-        <button type="button" onClick={() => setTab('income')} className={`min-h-[40px] rounded-xl text-xs font-semibold transition-colors ${tab === 'income' ? 'bg-emerald-500/20 text-emerald-200' : 'text-[#9BB0C9]'}`}>
+        <button type="button" onClick={() => setTab('income')} className={`m3-state-layer min-h-[40px] rounded-full text-xs font-semibold transition-colors ${tab === 'income' ? 'bg-emerald-500/20 text-emerald-200' : 'text-[var(--m3-on-surface-variant)]'}`}>
           {getText(lang, 'income')} ({data.categories.filter((c) => c.type === 'income').length})
         </button>
       </div>
@@ -252,8 +355,11 @@ export const CategoriesManager: React.FC<{ onBack: () => void }> = ({ onBack }) 
         {list.map((c) => (
           <div key={c.id} className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 p-3.5 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="h-10 w-10 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${c.color}22`, color: c.color }}>
-                <DynamicIcon name={c.icon} size={20} />
+              <div
+                className="h-10 w-10 rounded-2xl flex items-center justify-center shrink-0"
+                style={{ backgroundColor: `${c.color}24`, color: c.color }}
+              >
+                <DynamicIcon name={c.icon} size={22} filled />
               </div>
               <span className="text-sm font-medium text-[#E8EFF8] truncate">{c.name}</span>
             </div>
@@ -268,12 +374,36 @@ export const CategoriesManager: React.FC<{ onBack: () => void }> = ({ onBack }) 
           </div>
         ))}
         {list.length === 0 && (
-          <EmptyState icon={<MSym name="category" size={24} />} title={lang === 'en' ? 'No categories yet' : 'အမျိုးအစား မရှိသေးပါ'} description={lang === 'en' ? 'Tap Add above to create one.' : 'အပေါ်ရှိ ထည့်မည် ခလုတ်ဖြင့် ဖန်တီးနိုင်ပါသည်။'} />
+          <EmptyState icon={<MSym name="category" size={28} />} title={lang === 'en' ? 'No categories yet' : 'အမျိုးအစား မရှိသေးပါ'} description={lang === 'en' ? 'Tap Add above to create one.' : 'အပေါ်ရှိ ထည့်မည် ခလုတ်ဖြင့် ဖန်တီးနိုင်ပါသည်။'} />
         )}
       </div>
 
       <BottomSheet open={sheetOpen} onClose={() => setSheetOpen(false)} title={editing ? (lang === 'en' ? 'Edit Category' : 'အမျိုးအစား ပြင်ဆင်ရန်') : (lang === 'en' ? 'New Category' : 'အမျိုးအစား အသစ်')}>
         <form onSubmit={handleSave} className="space-y-3.5">
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-full bg-[#16243D] border border-slate-400/15">
+            <button
+              type="button"
+              onClick={() => setType('expense')}
+              className={`m3-state-layer min-h-[38px] rounded-full text-xs font-semibold transition-colors ${
+                type === 'expense'
+                  ? 'bg-rose-500/20 text-rose-200 border border-rose-400/30'
+                  : 'text-[var(--m3-on-surface-variant)]'
+              }`}
+            >
+              {getText(lang, 'expense')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setType('income')}
+              className={`m3-state-layer min-h-[38px] rounded-full text-xs font-semibold transition-colors ${
+                type === 'income'
+                  ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/30'
+                  : 'text-[var(--m3-on-surface-variant)]'
+              }`}
+            >
+              {getText(lang, 'income')}
+            </button>
+          </div>
           <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
             <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Name *' : 'အမည် *'}</label>
             <input type="text" value={name} onChange={(e) => setName(e.target.value)} placeholder={lang === 'en' ? 'Category name' : 'အမျိုးအစားအမည်'} className="w-full bg-transparent text-sm text-[#E8EFF8] mt-0.5 focus:outline-none" />
@@ -368,8 +498,11 @@ export const TagsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           return (
             <div key={t.id} className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 p-3.5 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                <div className="h-9 w-9 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: `${t.color}22`, color: t.color }}>
-                  <MSym name="label" size={18} />
+                <div
+                  className="h-10 w-10 rounded-2xl flex items-center justify-center shrink-0"
+                  style={{ backgroundColor: `${t.color}24`, color: t.color }}
+                >
+                  <MSym name="label" size={20} filled />
                 </div>
                 <div className="min-w-0">
                   <div className="text-sm font-medium text-[#E8EFF8] truncate">{t.name}</div>
@@ -390,7 +523,7 @@ export const TagsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           );
         })}
         {data.tags.length === 0 && (
-          <EmptyState icon={<MSym name="label" size={24} />} title={lang === 'en' ? 'No tags yet' : 'Tag မရှိသေးပါ'} description={lang === 'en' ? 'Create tags to organize and filter records.' : 'မှတ်တမ်းများကို လွယ်ကူစွာ ရှာဖွေရန် Tag များ ဖန်တီးပါ။'} />
+          <EmptyState icon={<MSym name="label" size={28} />} title={lang === 'en' ? 'No tags yet' : 'Tag မရှိသေးပါ'} description={lang === 'en' ? 'Create tags to organize and filter records.' : 'မှတ်တမ်းများကို လွယ်ကူစွာ ရှာဖွေရန် Tag များ ဖန်တီးပါ။'} />
         )}
       </div>
 
@@ -425,13 +558,37 @@ export const HistoryManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
     <div>
       <SectionHeader title={getText(lang, 'history')} onBack={onBack} />
       {data.history.length === 0 ? (
-        <EmptyState icon={<MSym name="history" size={24} />} title={lang === 'en' ? 'No history yet' : 'မှတ်တမ်း မရှိသေးပါ'} description={lang === 'en' ? 'Create, edit, and delete actions will appear here.' : 'ထည့်သွင်းခြင်း၊ ပြင်ဆင်ခြင်း၊ ဖျက်ခြင်းများ ဤနေရာတွင် ပေါ်ပါမည်။'} />
+        <EmptyState icon={<MSym name="history" size={28} />} title={lang === 'en' ? 'No history yet' : 'မှတ်တမ်း မရှိသေးပါ'} description={lang === 'en' ? 'Create, edit, and delete actions will appear here.' : 'ထည့်သွင်းခြင်း၊ ပြင်ဆင်ခြင်း၊ ဖျက်ခြင်းများ ဤနေရာတွင် ပေါ်ပါမည်။'} />
       ) : (
         <div className="space-y-2.5">
-          {data.history.map((h) => (
+          {data.history.map((h) => {
+            const rawTrim = (h.summary || '').trim();
+            let displaySummary = rawTrim;
+            if (lang === 'my') {
+              const onlyAmtMatch = rawTrim.match(/^([\d,]+(?:\.\d+)?)\s*(?:Ks|ကျပ်)$/i);
+              if (h.action === 'delete' && onlyAmtMatch) {
+                displaySummary = `ဖျက်ခဲ့သည် · ${onlyAmtMatch[1]} ကျပ်`;
+              } else {
+                displaySummary = rawTrim
+                  .replace(/^Deleted\s*[·-]\s*/i, 'ဖျက်ခဲ့သည် · ')
+                  .replace(/^Expense\s*[·-]\s*/i, 'အသုံးစရိတ် · ')
+                  .replace(/^Income\s*[·-]\s*/i, 'ဝင်ငွေ · ')
+                  .replace(/^Transfer\s*[·-]\s*/i, 'လွှဲပြောင်းမှု · ')
+                  .replace(/\bKs\b/gi, 'ကျပ်');
+                if (h.action === 'delete' && !/ဖျက်/.test(displaySummary)) {
+                  displaySummary = `ဖျက်ခဲ့သည် · ${displaySummary}`;
+                }
+              }
+            } else if (h.action === 'delete') {
+              const onlyAmtMatch = rawTrim.match(/^([\d,]+(?:\.\d+)?)\s*(?:Ks|ကျပ်)$/i);
+              if (onlyAmtMatch) {
+                displaySummary = `Deleted · ${onlyAmtMatch[1]} Ks`;
+              }
+            }
+            return (
             <div key={h.id} className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 p-4 flex items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-medium text-[#E8EFF8] break-words">{h.summary}</div>
+                <div className="text-sm font-medium text-[#E8EFF8] break-words">{displaySummary}</div>
                 <div className="text-[11px] text-[#9BB0C9] mt-1 tabular-nums">
                   {lang === 'en' ? new Date(h.timestamp).toLocaleString() : formatBurmeseDateTime(h.timestamp)}
                   {h.undone ? (lang === 'en' ? ' · Undone' : ' · ပြန်ဖျက်ပြီး') : ''}
@@ -447,7 +604,8 @@ export const HistoryManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
                 </button>
               )}
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

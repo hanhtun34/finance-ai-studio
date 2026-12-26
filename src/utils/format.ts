@@ -1,17 +1,17 @@
 export function formatKs(amount: number, showSign = false): string {
-  const safe = Number.isFinite(amount) ? Math.round(amount) : 0;
+  const safe = Number.isFinite(amount) ? (Math.round(amount) || 0) : 0;
   const abs = Math.abs(safe).toLocaleString('en-US');
   const sign = safe < 0 ? '-' : showSign && safe > 0 ? '+' : '';
   return `${sign}${abs} ကျပ်`;
 }
 
 export function formatNumber(amount: number): string {
-  const safe = Number.isFinite(amount) ? Math.round(amount) : 0;
+  const safe = Number.isFinite(amount) ? (Math.round(amount) || 0) : 0;
   return safe.toLocaleString('en-US');
 }
 
 export function formatMoney(amount: number, lang: 'my' | 'en', showSign = false): string {
-  const safe = Number.isFinite(amount) ? Math.round(amount) : 0;
+  const safe = Number.isFinite(amount) ? (Math.round(amount) || 0) : 0;
   const abs = Math.abs(safe).toLocaleString('en-US');
   const sign = safe < 0 ? '-' : showSign && safe > 0 ? '+' : '';
   return lang === 'en' ? `${sign}${abs} Ks` : `${sign}${abs} ကျပ်`;
@@ -22,15 +22,17 @@ export function getAmountToneClass(
   positiveClass = 'text-emerald-400',
   zeroClass = 'text-[#E8EFF8]'
 ): string {
-  const safe = Number.isFinite(amount) ? Math.round(amount) : 0;
+  const safe = Number.isFinite(amount) ? (Math.round(amount) || 0) : 0;
   if (safe < 0) return 'text-rose-400';
   if (safe > 0) return positiveClass;
   return zeroClass;
 }
 
 export function formatCompactKs(amount: number): string {
-  const abs = Math.abs(amount);
-  const sign = amount < 0 ? '-' : '';
+  const safe = Number.isFinite(amount) ? amount : 0;
+  const rounded = Math.round(safe) || 0;
+  const abs = Math.abs(rounded);
+  const sign = rounded < 0 ? '-' : '';
   if (abs >= 1_000_000) {
     return `${sign}${(abs / 1_000_000).toFixed(abs >= 10_000_000 ? 0 : 1)}သန်း`;
   }
@@ -40,7 +42,7 @@ export function formatCompactKs(amount: number): string {
   if (abs >= 1_000) {
     return `${sign}${Math.round(abs / 1_000)}k`;
   }
-  return `${sign}${Math.round(abs)}`;
+  return `${sign}${abs}`;
 }
 
 export const MYANMAR_MONTHS = [
@@ -56,6 +58,21 @@ export const MYANMAR_MONTHS = [
   'အောက်တိုဘာ',
   'နိုဝင်ဘာ',
   'ဒီဇင်ဘာ',
+];
+
+export const MYANMAR_MONTHS_SHORT = [
+  'ဇန်',
+  'ဖေ',
+  'မတ်',
+  'ဧပြီ',
+  'မေ',
+  'ဇွန်',
+  'ဇူ',
+  'သြ',
+  'စက်',
+  'အောက်',
+  'နို',
+  'ဒီ',
 ];
 
 export const MYANMAR_WEEKDAYS_SHORT = ['တနင်္ဂနွေ', 'တနင်္လာ', 'အင်္ဂါ', 'ဗုဒ္ဓဟူး', 'ကြာသပတေး', 'သောကြာ', 'စနေ'];

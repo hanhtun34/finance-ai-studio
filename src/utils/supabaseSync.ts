@@ -1,8 +1,11 @@
 import { isValidThemeId } from './themes';
+import { isValidAppIconId } from './appIcons';
 import {
+  AnimatedAvatarId,
   AppDataState,
   AuthSession,
   Debt,
+  isValidAnimatedAvatarId,
   PendingSyncConflict,
   RecurringRule,
   SyncConflict,
@@ -17,6 +20,7 @@ import { resolveMaterialSymbol } from './icons';
 import {
   dedupeCanonicalWallets,
   EMPTY_DEFAULT_WALLETS,
+  ensureRequiredDefaultCategories,
   getCanonicalWalletKey,
   hasRealUserRecords,
   isDemoCleared,
@@ -24,6 +28,11 @@ import {
   isWalletDemoOpening,
   stripDemoFromState,
 } from '../data/seedData';
+import {
+  mergeEntryMemory,
+  normalizeEntryMemory,
+  normalizeTemplates,
+} from './entryHelpers';
 
 // Exact Supabase backend & sync format matched from https://hanhtun34.github.io/finance-app/
 export const SB_URL =
@@ -54,10 +63,11 @@ export interface FinanceWebV1Envelope {
       name: string;
       avatarType?: 'icon' | 'animated' | 'photo';
       avatarIcon?: string;
-      avatarAnimatedId?: 'coin' | 'wallet' | 'star' | 'wave';
+      avatarAnimatedId?: AnimatedAvatarId;
       avatarColor?: string;
       avatarPhotoDataUrl?: string;
       themeId?: string;
+      appIconId?: string;
     };
     wallets: Array<{ id: string; name: string; icon: string; opening: number; color?: string; note?: string }>;
     txs: Array<{
@@ -115,6 +125,8 @@ export interface FinanceWebV1Envelope {
     tags?: AppDataState['tags'];
     budgets?: AppDataState['budgets'];
     savingsGoals?: AppDataState['savingsGoals'];
+    templates?: AppDataState['templates'];
+    entryMemory?: AppDataState['entryMemory'];
   };
 }
 
@@ -135,8 +147,11 @@ const LEGACY_CATEGORY_ALIASES: Record<string, string> = {
   'ရင်းနှီးမြှုပ်နှံမှုအမြတ်': 'c_invest',
   'လက်ဆောင်/မုန့်ဖိုး': 'c_gift',
   'အခြားဝင်ငွေ': 'c_other_inc',
-  'အကြွေးပြန်ရ': 'c_other_inc',
-  'အကြွေးပြန်ဆပ်': 'c_other_exp',
+  'အကြွေးပြန်ရ': 'c_debt_recv',
+  'အကြွေးပြန်ရငွေ': 'c_debt_recv',
+  'အကြွေးပြန်ဆပ်': 'c_debt_repay',
+  'အကြွေးဆပ်ခြင်း': 'c_debt_repay',
+  'ငွေချေးပေးခြင်း': 'c_lend',
   'အခြား': 'c_other_exp',
   'အထွေထွေ': 'c_other_exp',
 };
@@ -606,6 +621,7 @@ export function toFinanceWebV1Envelope(state: AppDataState): FinanceWebV1Envelop
       avatarAnimatedId: state.settings.avatarAnimatedId || 'coin',
       avatarColor: state.settings.avatarColor || '#22D3EE',
       ...(state.settings.themeId && isValidThemeId(state.settings.themeId) ? { themeId: state.settings.themeId } : {}),
+      ...(state.settings.appIconId && isValidAppIconId(state.settings.appIconId) ? { appIconId: state.settings.appIconId } : {}),
       ...(syncablePhoto ? { avatarPhotoDataUrl: syncablePhoto } : {}),
     },
     wallets: state.wallets.map((w) => ({
@@ -671,6 +687,10 @@ export function toFinanceWebV1Envelope(state: AppDataState): FinanceWebV1Envelop
     tags: realTags,
     budgets: realBudgets,
     savingsGoals: realGoals,
+    ...(state.templates && state.templates.length > 0 ? { templates: state.templates } : {}),
+    ...(state.entryMemory && (state.entryMemory.recentNotes?.length > 0 || Object.keys(state.entryMemory.byType || {}).length > 0)
+      ? { entryMemory: state.entryMemory }
+      : {}),
   };
 
   return {
@@ -696,6 +716,8 @@ export function fromFinanceWebV1Data(
   tags: AppDataState['tags'];
   budgets: AppDataState['budgets'];
   savingsGoals: AppDataState['savingsGoals'];
+  templates: NonNullable<AppDataState['templates']>;
+  entryMemory?: AppDataState['entryMemory'];
   warnings: string[];
 } {
   const warnings: string[] = [];
@@ -889,6 +911,8 @@ export function fromFinanceWebV1Data(
     tags: Array.isArray(remote.tags) ? (remote.tags as AppDataState['tags']) : [],
     budgets: Array.isArray(remote.budgets) ? (remote.budgets as AppDataState['budgets']) : [],
     savingsGoals: Array.isArray(remote.savingsGoals) ? (remote.savingsGoals as AppDataState['savingsGoals']) : [],
+    templates: normalizeTemplates(remote.templates),
+    entryMemory: remote.entryMemory ? normalizeEntryMemory(remote.entryMemory) : undefined,
     warnings,
   };
 }
@@ -1306,12 +1330,7 @@ export function mergeCollectionsSafe(
     if (typeof remProfile.avatarIcon === 'string' && remProfile.avatarIcon) {
       nextSettings.avatarIcon = remProfile.avatarIcon;
     }
-    if (
-      remProfile.avatarAnimatedId === 'coin' ||
-      remProfile.avatarAnimatedId === 'wallet' ||
-      remProfile.avatarAnimatedId === 'star' ||
-      remProfile.avatarAnimatedId === 'wave'
-    ) {
+    if (isValidAnimatedAvatarId(remProfile.avatarAnimatedId)) {
       nextSettings.avatarAnimatedId = remProfile.avatarAnimatedId;
     }
     if (typeof remProfile.avatarColor === 'string' && remProfile.avatarColor) {
@@ -1327,6 +1346,9 @@ export function mergeCollectionsSafe(
     if (isValidThemeId(remProfile.themeId)) {
       nextSettings.themeId = remProfile.themeId;
     }
+    if (isValidAppIconId(remProfile.appIconId)) {
+      nextSettings.appIconId = remProfile.appIconId;
+    }
     mergedSettings = nextSettings;
   }
 
@@ -1336,10 +1358,27 @@ export function mergeCollectionsSafe(
       transactions: finalCanon.transactions,
       debts: finalCanon.debts,
       recurringRules: finalCanon.recurringRules,
-      categories: mergeSimple(workingLocal.categories, remote.categories),
+      categories: ensureRequiredDefaultCategories(mergeSimple(workingLocal.categories, remote.categories)),
       tags: mergeSimple(workingLocal.tags, remote.tags, 'tags'),
       budgets: mergeSimple(workingLocal.budgets, remote.budgets, 'budgets'),
       savingsGoals: finalCanon.savingsGoals,
+      templates: (() => {
+        const localTpls = normalizeTemplates(workingLocal.templates);
+        const remoteTpls = normalizeTemplates(remote.templates);
+        const tplMap = new Map(localTpls.map((t) => [t.id, t]));
+        for (const rt of remoteTpls) {
+          const lt = tplMap.get(rt.id);
+          if (!lt) {
+            tplMap.set(rt.id, rt);
+          } else {
+            const ltMs = Date.parse(lt.updatedAt || '') || 0;
+            const rtMs = Date.parse(rt.updatedAt || '') || 0;
+            if (rtMs > ltMs) tplMap.set(rt.id, rt);
+          }
+        }
+        return Array.from(tplMap.values()).sort((a, b) => a.sortOrder - b.sortOrder);
+      })(),
+      entryMemory: mergeEntryMemory(workingLocal.entryMemory, remote.entryMemory),
       ...(mergedSettings ? { settings: mergedSettings } : {}),
       demoStatus: workingLocal.demoStatus,
       demoCleared: workingLocal.demoCleared,
@@ -1360,7 +1399,7 @@ export function mergeCollectionsSafe(
       remote.transactions.filter((t) => remoteWalletIdMap.has(t.walletId) || (t.toWalletId && remoteWalletIdMap.has(t.toWalletId))).length,
     warnings: [
       ...remote.warnings,
-      ...finalCanon.mergeDetails.map((d) => `Merged duplicate wallet into ${d.canonicalName}: ${d.mergedFrom.join(', ')}`),
+      ...finalCanon.mergeDetails.map((d) => `Merged duplicate wallet into ${d.toName}: ${d.fromName}`),
     ],
   };
 }
@@ -1452,6 +1491,21 @@ export function computeCanonicalContentHash(state: AppDataState): string {
       id: t.id,
       name: t.name,
     })),
+    ...(cleanState.templates && cleanState.templates.length > 0
+      ? {
+          templates: byId(cleanState.templates).map((tpl) => ({
+            id: tpl.id,
+            name: tpl.name,
+            type: tpl.type,
+            amount: tpl.amount ? Math.round(tpl.amount) : 0,
+            walletId: normWalletId(tpl.walletId),
+            toWalletId: normWalletId(tpl.toWalletId),
+            categoryId: tpl.categoryId || '',
+            note: tpl.note || '',
+            sortOrder: tpl.sortOrder,
+          })),
+        }
+      : {}),
   };
 
   return computeDataHash(canonical);
@@ -1523,12 +1577,7 @@ function mergeSafeProfileSettings(
   if (typeof remProfile.avatarIcon === 'string' && remProfile.avatarIcon) {
     nextSettings.avatarIcon = remProfile.avatarIcon;
   }
-  if (
-    remProfile.avatarAnimatedId === 'coin' ||
-    remProfile.avatarAnimatedId === 'wallet' ||
-    remProfile.avatarAnimatedId === 'star' ||
-    remProfile.avatarAnimatedId === 'wave'
-  ) {
+  if (isValidAnimatedAvatarId(remProfile.avatarAnimatedId)) {
     nextSettings.avatarAnimatedId = remProfile.avatarAnimatedId;
   }
   if (typeof remProfile.avatarColor === 'string' && remProfile.avatarColor) {
@@ -1543,6 +1592,9 @@ function mergeSafeProfileSettings(
   }
   if (isValidThemeId(remProfile.themeId)) {
     nextSettings.themeId = remProfile.themeId;
+  }
+  if (isValidAppIconId(remProfile.appIconId)) {
+    nextSettings.appIconId = remProfile.appIconId;
   }
   return nextSettings;
 }
@@ -1633,8 +1685,9 @@ export function buildCloudReplacedState(
   });
 
   // Preserve default/local categories if cloud doesn't provide them; otherwise combine safely keeping cloud ids
-  const categories =
-    remote.categories.length > 0 ? remote.categories : localReal.categories;
+  const categories = ensureRequiredDefaultCategories(
+    remote.categories.length > 0 ? remote.categories : localReal.categories
+  );
 
   return {
     nextState: {
@@ -1647,6 +1700,8 @@ export function buildCloudReplacedState(
       tags: remote.tags,
       budgets: remote.budgets,
       savingsGoals: finalCanon.savingsGoals,
+      templates: remote.templates,
+      entryMemory: remote.entryMemory ? normalizeEntryMemory(remote.entryMemory) : localReal.entryMemory,
       settings: mergeSafeProfileSettings(localReal.settings, remoteRaw),
     },
     warnings: remote.warnings,
