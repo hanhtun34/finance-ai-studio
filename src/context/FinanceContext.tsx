@@ -330,11 +330,11 @@ interface FinanceContextValue {
   registerSyncAccount: (email: string, password: string, displayName: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
   loginSyncAccount: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   logoutSyncAccount: () => Promise<void>;
-  syncNow: () => Promise<void>;
+  syncNow: (opts?: { silent?: boolean; sessionOverride?: AuthSession }) => Promise<void>;
   pullCloudBackup: (
     sessionOverride?: AuthSession,
     triggerOverride?: SyncConflictTrigger,
-    opts?: { silent?: boolean }
+    opts?: { silent?: boolean; pushPendingAfter?: boolean }
   ) => Promise<{ ok: boolean; error?: string; conflictCount?: number; pulledCount?: number }>;
   resolveSyncConflict: (conflict: SyncConflict, choice: 'local' | 'remote') => void;
   remoteUpdateNotice: { count: number; at: string; deviceName?: string } | null;
@@ -512,9 +512,45 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const lastRemoteToastAtRef = useRef(0);
   const lastDebouncedPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastRealtimePullTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pushRetryCountRef = useRef(0);
+  const pushRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const syncNowRef = useRef<((opts?: { silent?: boolean; sessionOverride?: AuthSession }) => Promise<void>) | null>(null);
   const aiDecidingConflictRef = useRef<string | null>(null);
   const recentRequestIdsRef = useRef<Set<string>>(new Set());
   const lastActionSigRef = useRef<{ sig: string; at: number }>({ sig: '', at: 0 });
+
+  const clearPushRetry = useCallback(() => {
+    pushRetryCountRef.current = 0;
+    if (pushRetryTimerRef.current) {
+      clearTimeout(pushRetryTimerRef.current);
+      pushRetryTimerRef.current = null;
+    }
+  }, []);
+
+  const schedulePushRetry = useCallback((reason: string, sessionOverride?: AuthSession) => {
+    const nonRetryable = reason === 'auth' || reason === 'oversight' || reason === 'conflict' || reason === 'format' || reason === 'config';
+    if (nonRetryable) return;
+    const delays = [2000, 5000, 10000, 20000];
+    const attempt = pushRetryCountRef.current;
+    if (attempt >= delays.length) return;
+    pushRetryCountRef.current = attempt + 1;
+    if (pushRetryTimerRef.current) clearTimeout(pushRetryTimerRef.current);
+    pushRetryTimerRef.current = setTimeout(() => {
+      pushRetryTimerRef.current = null;
+      if (!syncInFlightRef.current && dataRef.current.syncQueue.length > 0 && navigator.onLine) {
+        void syncNowRef.current?.({ silent: true, sessionOverride });
+      }
+    }, delays[attempt]);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pushRetryTimerRef.current) {
+        clearTimeout(pushRetryTimerRef.current);
+        pushRetryTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Keep latest data ref synced for async sync flows
   useEffect(() => {
@@ -3007,9 +3043,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (
       sessionOverride?: AuthSession,
       triggerOverride?: SyncConflictTrigger,
-      opts?: { silent?: boolean }
+      opts?: { silent?: boolean; pushPendingAfter?: boolean }
     ): Promise<{ ok: boolean; error?: string; conflictCount?: number; pulledCount?: number }> => {
       const silent = Boolean(opts?.silent);
+      const pushPendingAfter = Boolean(opts?.pushPendingAfter);
       const session = sessionOverride || authSession;
       const trigger: SyncConflictTrigger = triggerOverride || 'pull';
       const actionTag: SyncDiagnostics['lastAction'] =
@@ -3099,8 +3136,62 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const plan = evaluateSyncPlan(dataRef.current, row, session.user.id, trigger);
 
         if (plan.kind === 'not_found') {
-          if (silent) {
+          if (pushPendingAfter && plan.localHasReal) {
+            const result = await pushFinanceWebV1(
+              session,
+              (next) => setAuthSession(next),
+              plan.localRealState,
+              row,
+              { expectedRev: remoteMeta.rev }
+            );
+            lastRemoteRowRef.current = result.row;
+            saveSyncMeta(session.user.id, result.hash, plan.localHash, result.savedAt, result.rev);
+            setData((prev) => ({
+              ...prev,
+              syncQueue: [],
+              settings: {
+                ...prev.settings,
+                lastSyncedAt: result.savedAt,
+                syncAccountEmail: session.user.email || prev.settings.syncAccountEmail,
+              },
+            }));
+            setPendingSyncConflict(null);
+            setSyncConflictSheetOpen(false);
+            setSyncConflicts([]);
+            clearPushRetry();
             setSyncStatus(idleLiveStatus());
+            setSyncError(null);
+            setSyncDiagnostics((prev) => ({
+              ...prev,
+              lastAction: 'sync',
+              lastPulledCount: 0,
+              lastPushedCount: result.pushedCount,
+              lastDemoStrippedCount: plan.demoStrippedCount,
+              lastEnvelopeVariant: 'finance_web_v1_v2',
+              lastErrorReason: null,
+              lastErrorMessage: null,
+              parseWarnings: [],
+              lastRevision: result.rev,
+              updatedAt: new Date().toISOString(),
+            }));
+            notifyRemoteBroadcast({ rev: result.rev, mutationId: result.mutationId });
+            if (!silent) {
+              showSnackbar(
+                tr(
+                  `Sync ပြီးပါပြီ — Cloud သို့ မှတ်တမ်း ${result.pushedCount} ခု ပို့ပြီး`,
+                  `Synced — pushed ${result.pushedCount} records to cloud`
+                ),
+                'success'
+              );
+            }
+            return { ok: true, conflictCount: 0, pulledCount: 0 };
+          }
+          if (pushPendingAfter || silent) {
+            if (pushPendingAfter && dataRef.current.syncQueue.length > 0) {
+              setData((prev) => ({ ...prev, syncQueue: [] }));
+            }
+            setSyncStatus(idleLiveStatus());
+            setSyncError(null);
             return { ok: true, conflictCount: 0, pulledCount: 0 };
           }
           const msg = tr(
@@ -3189,6 +3280,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setPendingSyncConflict(null);
           setSyncConflictSheetOpen(false);
           setSyncConflicts([]);
+          clearPushRetry();
           setSyncStatus(idleLiveStatus());
           setSyncError(null);
           setSyncDiagnostics((prev) => ({
@@ -3240,7 +3332,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           const syncedTime = plan.savedAt || row?.updated_at || new Date().toISOString();
           const envHash = toFinanceWebV1Envelope(plan.localRealState).hash;
           saveSyncMeta(session.user.id, envHash, plan.localHash, syncedTime, remoteMeta.rev);
-          if (!silent) {
+          if (!silent || dataRef.current.syncQueue.length > 0) {
             setData((prev) => ({
               ...prev,
               syncQueue: [],
@@ -3254,6 +3346,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setPendingSyncConflict(null);
           setSyncConflictSheetOpen(false);
           setSyncConflicts([]);
+          clearPushRetry();
           setSyncStatus(idleLiveStatus());
           setSyncError(null);
           setSyncDiagnostics((prev) => ({
@@ -3274,9 +3367,61 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return { ok: true, conflictCount: 0, pulledCount: 0 };
         }
 
+        if (plan.kind === 'auto_push' && pushPendingAfter) {
+          const result = await pushFinanceWebV1(
+            session,
+            (next) => setAuthSession(next),
+            plan.localRealState,
+            row,
+            { expectedRev: remoteMeta.rev }
+          );
+          lastRemoteRowRef.current = result.row;
+          saveSyncMeta(session.user.id, result.hash, plan.localHash, result.savedAt, result.rev);
+          setData((prev) => ({
+            ...prev,
+            syncQueue: [],
+            settings: {
+              ...prev.settings,
+              lastSyncedAt: result.savedAt,
+              syncAccountEmail: session.user.email || prev.settings.syncAccountEmail,
+            },
+          }));
+          setPendingSyncConflict(null);
+          setSyncConflictSheetOpen(false);
+          setSyncConflicts([]);
+          clearPushRetry();
+          setSyncStatus(idleLiveStatus());
+          setSyncError(null);
+          setSyncDiagnostics((prev) => ({
+            ...prev,
+            lastAction: 'sync',
+            lastPulledCount: 0,
+            lastPushedCount: result.pushedCount,
+            lastDemoStrippedCount: plan.demoStrippedCount,
+            lastEnvelopeVariant: plan.variant || 'finance_web_v1_v2',
+            lastErrorReason: null,
+            lastErrorMessage: null,
+            parseWarnings: plan.warnings,
+            lastRevision: result.rev,
+            updatedAt: new Date().toISOString(),
+          }));
+          notifyRemoteBroadcast({ rev: result.rev, mutationId: result.mutationId });
+          if (!silent && !result.skippedUnchanged) {
+            showSnackbar(
+              tr(
+                `Sync ပြီးပါပြီ — Cloud သို့ မှတ်တမ်း ${result.pushedCount} ခု ပို့ပြီး`,
+                `Synced — pushed ${result.pushedCount} records to cloud`
+              ),
+              'success'
+            );
+          }
+          return { ok: true, conflictCount: 0, pulledCount: 0 };
+        }
+
         setPendingSyncConflict(null);
         setSyncConflictSheetOpen(false);
         setSyncConflicts([]);
+        clearPushRetry();
         setSyncStatus(idleLiveStatus());
         setSyncError(null);
         setSyncDiagnostics((prev) => ({
@@ -3316,13 +3461,16 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           lastErrorMessage: classified.message,
           updatedAt: new Date().toISOString(),
         }));
+        if (pushPendingAfter && dataRef.current.syncQueue.length > 0) {
+          schedulePushRetry(classified.reason, session);
+        }
         if (!silent) showSnackbar(classified.message, 'error');
         return { ok: false, error: classified.message };
       } finally {
         syncInFlightRef.current = false;
       }
     },
-    [authSession, idleLiveStatus, isOnline, lang, runOversightCheck, showSnackbar, tr, triggerConflictDialog]
+    [authSession, clearPushRetry, idleLiveStatus, isOnline, lang, notifyRemoteBroadcast, runOversightCheck, schedulePushRetry, showSnackbar, tr, triggerConflictDialog]
   );
 
   const registerSyncAccount = useCallback(
@@ -3342,10 +3490,13 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setSyncStatus('idle');
         setSyncError(null);
         showSnackbar(tr('Supabase အကောင့် ဖန်တီးပြီးပါပြီ', 'Supabase account created'), 'success');
+        if (isOnline) {
+          void pullCloudBackup(res.session, 'login', { pushPendingAfter: true });
+        }
       }
       return { ok: true, message: res.message };
     },
-    [showSnackbar, updateSettings, tr]
+    [isOnline, pullCloudBackup, showSnackbar, updateSettings, tr]
   );
 
   const loginSyncAccount = useCallback(
@@ -3360,7 +3511,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setSyncError(null);
       showSnackbar(tr('Supabase အကောင့် ဝင်ရောက်ပြီးပါပြီ — ဒေတာ စစ်ဆေးနေသည်...', 'Signed in — checking your cloud records...'), 'success');
       if (isOnline) {
-        void pullCloudBackup(res.session, 'login');
+        void pullCloudBackup(res.session, 'login', { pushPendingAfter: true });
       }
       return { ok: true };
     },
@@ -3368,6 +3519,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const logoutSyncAccount = useCallback(async () => {
+    clearPushRetry();
     realtimeClientRef.current?.disconnect();
     realtimeClientRef.current = null;
     realtimeConnectedRef.current = false;
@@ -3386,7 +3538,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       onlineDevices: [],
     }));
     showSnackbar(tr('အကောင့်မှ ထွက်လိုက်ပါပြီ', 'Signed out'));
-  }, [authSession, isOnline, showSnackbar, tr]);
+  }, [authSession, clearPushRetry, isOnline, showSnackbar, tr]);
 
   // Check Supabase config status on mount
   useEffect(() => {
@@ -3407,19 +3559,21 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Auto-pull once on app boot when an active Supabase session is already saved
+  // Auto-pull (and push any pending local edits) once on app boot when an active Supabase session is already saved
   useEffect(() => {
     if (autoPulledBootRef.current) return;
     if (!authSession || !isOnline) return;
     autoPulledBootRef.current = true;
-    void pullCloudBackup(authSession, 'login');
+    void pullCloudBackup(authSession, 'login', { pushPendingAfter: true });
   }, [authSession, isOnline, pullCloudBackup]);
 
   // Smart single-copy sync: CAS expectedRev check, auto-handles empty/identical/one-side-changed,
   // invokes AI conflict decision on real conflict, and broadcasts live updates to other devices/tabs.
-  const syncNow = useCallback(async (opts?: { silent?: boolean }) => {
+  const syncNow = useCallback(async (opts?: { silent?: boolean; sessionOverride?: AuthSession }) => {
     const silent = Boolean(opts?.silent);
-    if (!authSession) return;
+    const activeSession = opts?.sessionOverride || authSession;
+    if (!activeSession) return;
+    if (!silent) clearPushRetry();
     if (!isOnline) {
       if (silent) return;
       const msg = tr('အင်တာနက် မရှိပါ။', 'You are offline.');
@@ -3462,10 +3616,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setSyncError(null);
     }
     try {
-      const latestRow = await fetchSupabaseSyncRow(authSession, (next) => setAuthSession(next));
+      const latestRow = await fetchSupabaseSyncRow(activeSession, (next) => setAuthSession(next));
       const latestMeta = getEnvelopeMeta(latestRow);
       lastRemoteRowRef.current = latestRow;
-      const plan = evaluateSyncPlan(dataRef.current, latestRow, authSession.user.id, 'sync');
+      const plan = evaluateSyncPlan(dataRef.current, latestRow, activeSession.user.id, 'sync');
 
       if (plan.kind === 'format_error') {
         const msg = tr(
@@ -3495,7 +3649,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (plan.kind === 'auto_pull') {
         const syncedTime = plan.savedAt || latestRow?.updated_at || new Date().toISOString();
         const envHash = toFinanceWebV1Envelope(plan.cloudState).hash;
-        saveSyncMeta(authSession.user.id, envHash, plan.cloudHash, syncedTime, latestMeta.rev);
+        saveSyncMeta(activeSession.user.id, envHash, plan.cloudHash, syncedTime, latestMeta.rev);
         isApplyingRemoteRef.current = true;
         setData((prev) => ({
           ...prev,
@@ -3524,7 +3678,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             themeId: plan.cloudState.settings.themeId ?? prev.settings.themeId,
             appIconId: plan.cloudState.settings.appIconId ?? prev.settings.appIconId,
             lastSyncedAt: syncedTime,
-            syncAccountEmail: authSession.user.email || prev.settings.syncAccountEmail,
+            syncAccountEmail: activeSession.user.email || prev.settings.syncAccountEmail,
           },
         }));
         window.setTimeout(() => {
@@ -3570,7 +3724,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const syncedTime = plan.savedAt || latestRow?.updated_at || new Date().toISOString();
         if (plan.kind === 'identical') {
           const envHash = toFinanceWebV1Envelope(plan.localRealState).hash;
-          saveSyncMeta(authSession.user.id, envHash, plan.localHash, syncedTime, latestMeta.rev);
+          saveSyncMeta(activeSession.user.id, envHash, plan.localHash, syncedTime, latestMeta.rev);
         }
         setData((prev) => ({
           ...prev,
@@ -3578,12 +3732,13 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           settings: {
             ...prev.settings,
             lastSyncedAt: syncedTime,
-            syncAccountEmail: authSession.user.email || prev.settings.syncAccountEmail,
+            syncAccountEmail: activeSession.user.email || prev.settings.syncAccountEmail,
           },
         }));
         setPendingSyncConflict(null);
         setSyncConflictSheetOpen(false);
         setSyncConflicts([]);
+        clearPushRetry();
         setSyncStatus(idleLiveStatus());
         setSyncError(null);
         setSyncDiagnostics((prev) => ({
@@ -3611,14 +3766,14 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       // not_found (first push) or auto_push (cloud empty / only local changed)
       const stateToPush = plan.localRealState;
       const result = await pushFinanceWebV1(
-        authSession,
+        activeSession,
         (next) => setAuthSession(next),
         stateToPush,
         latestRow,
         { expectedRev: latestMeta.rev }
       );
       lastRemoteRowRef.current = result.row;
-      saveSyncMeta(authSession.user.id, result.hash, plan.localHash, result.savedAt, result.rev);
+      saveSyncMeta(activeSession.user.id, result.hash, plan.localHash, result.savedAt, result.rev);
 
       setData((prev) => ({
         ...prev,
@@ -3626,12 +3781,13 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         settings: {
           ...prev.settings,
           lastSyncedAt: result.savedAt,
-          syncAccountEmail: authSession.user.email || prev.settings.syncAccountEmail,
+          syncAccountEmail: activeSession.user.email || prev.settings.syncAccountEmail,
         },
       }));
       setPendingSyncConflict(null);
       setSyncConflictSheetOpen(false);
       setSyncConflicts([]);
+      clearPushRetry();
       setSyncStatus(idleLiveStatus());
       setSyncError(null);
       setSyncDiagnostics((prev) => ({
@@ -3661,8 +3817,8 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const code = (err as { code?: string } | null)?.code;
       if (code === 'SYNC_CONFLICT') {
         try {
-          const freshRow = await fetchSupabaseSyncRow(authSession, (next) => setAuthSession(next));
-          const freshPlan = evaluateSyncPlan(dataRef.current, freshRow, authSession.user.id, 'push_conflict');
+          const freshRow = await fetchSupabaseSyncRow(activeSession, (next) => setAuthSession(next));
+          const freshPlan = evaluateSyncPlan(dataRef.current, freshRow, activeSession.user.id, 'push_conflict');
           if (freshPlan.kind === 'conflict') {
             triggerConflictDialog(freshPlan.conflict, 'sync');
             return;
@@ -3671,15 +3827,16 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             // Single safe retry after CAS refetch when only local changed
             const fm = getEnvelopeMeta(freshRow);
             const retryRes = await pushFinanceWebV1(
-              authSession,
+              activeSession,
               (next) => setAuthSession(next),
               freshPlan.localRealState,
               freshRow,
               { expectedRev: fm.rev }
             );
             lastRemoteRowRef.current = retryRes.row;
-            saveSyncMeta(authSession.user.id, retryRes.hash, freshPlan.localHash, retryRes.savedAt, retryRes.rev);
+            saveSyncMeta(activeSession.user.id, retryRes.hash, freshPlan.localHash, retryRes.savedAt, retryRes.rev);
             setData((prev) => ({ ...prev, syncQueue: [], settings: { ...prev.settings, lastSyncedAt: retryRes.savedAt } }));
+            clearPushRetry();
             setSyncStatus(idleLiveStatus());
             setSyncDiagnostics((prev) => ({ ...prev, lastRevision: retryRes.rev, lastPushedCount: retryRes.pushedCount, updatedAt: new Date().toISOString() }));
             notifyRemoteBroadcast({ rev: retryRes.rev, mutationId: retryRes.mutationId });
@@ -3699,11 +3856,18 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         lastErrorMessage: classified.message,
         updatedAt: new Date().toISOString(),
       }));
+      if (dataRef.current.syncQueue.length > 0) {
+        schedulePushRetry(classified.reason, activeSession);
+      }
       if (!silent) showSnackbar(classified.message, 'error');
     } finally {
       syncInFlightRef.current = false;
     }
-  }, [authSession, idleLiveStatus, isOnline, lang, notifyRemoteBroadcast, runOversightCheck, showSnackbar, tr, triggerConflictDialog]);
+  }, [authSession, clearPushRetry, idleLiveStatus, isOnline, lang, notifyRemoteBroadcast, runOversightCheck, schedulePushRetry, showSnackbar, tr, triggerConflictDialog]);
+
+  useEffect(() => {
+    syncNowRef.current = syncNow;
+  }, [syncNow]);
 
   const resolvePendingSyncConflict = useCallback(
     async (choice: SyncResolutionChoice): Promise<{ ok: boolean; error?: string }> => {

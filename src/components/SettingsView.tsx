@@ -454,6 +454,16 @@ export const SettingsView: React.FC<{
                   {' · '}
                   {lang === 'en' ? '1 copy' : 'တစောင်တည်း'}
                 </div>
+                {!syncDiagnostics.configMissing && (
+                  <div className="text-xs text-emerald-300/85 mt-0.5 flex items-center gap-1">
+                    <MSym name="verified" size={14} className="shrink-0" />
+                    <span>
+                      {lang === 'en'
+                        ? 'Built-in Supabase ready (no env vars needed)'
+                        : 'မူလ Supabase အသင့်ရှိသည် (env ထည့်ရန် မလိုပါ)'}
+                    </span>
+                  </div>
+                )}
                 {data.settings.lastSyncedAt && (
                   <div className="text-xs text-[#9BB0C9] mt-0.5 tabular-nums">
                     {getText(lang, 'syncLast')}:{' '}
@@ -677,21 +687,30 @@ export const SettingsView: React.FC<{
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => { setAuthErr(null); setAuthMsg(null); setAuthSheet('login'); }}
-                className="min-h-[42px] rounded-xl bg-cyan-400/15 border border-cyan-400/30 text-cyan-200 text-xs font-semibold"
-              >
-                {getText(lang, 'syncLogin')}
-              </button>
-              <button
-                type="button"
-                onClick={() => { setAuthErr(null); setAuthMsg(null); setAuthSheet('register'); }}
-                className="min-h-[42px] rounded-xl bg-[#16243D] border border-slate-400/15 text-[#CBD5E1] text-xs font-medium"
-              >
-                {getText(lang, 'syncSignup')}
-              </button>
+            <div className="space-y-2">
+              {data.syncQueue.length > 0 && (
+                <div className="rounded-xl bg-cyan-500/10 border border-cyan-400/25 px-3 py-2 text-xs text-cyan-100 leading-relaxed">
+                  {lang === 'en'
+                    ? `${data.syncQueue.length} local change(s) saved safely. Sign in to pull cloud data and automatically upload them.`
+                    : `စက်တွင်းပြောင်းလဲမှု ${data.syncQueue.length} ခုကို လုံခြုံစွာ သိမ်းထားပါသည်။ အကောင့်ဝင်လိုက်တာနဲ့ Cloud မှ ဆွဲယူပြီး အလိုအလျောက် တင်ပေးပါမည်။`}
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => { setAuthErr(null); setAuthMsg(null); setAuthSheet('login'); }}
+                  className="min-h-[42px] rounded-xl bg-cyan-400/15 border border-cyan-400/30 text-cyan-200 text-xs font-semibold"
+                >
+                  {getText(lang, 'syncLogin')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setAuthErr(null); setAuthMsg(null); setAuthSheet('register'); }}
+                  className="min-h-[42px] rounded-xl bg-[#16243D] border border-slate-400/15 text-[#CBD5E1] text-xs font-medium"
+                >
+                  {getText(lang, 'syncSignup')}
+                </button>
+              </div>
             </div>
           )}
 

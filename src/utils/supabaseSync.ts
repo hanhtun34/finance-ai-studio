@@ -2625,6 +2625,10 @@ export class SupabaseRealtimeClient {
   private closedManually = false;
   private joinedPgTopic = '';
   private joinedBcTopic = '';
+  private pgJoined = false;
+  private bcJoined = false;
+  private pgJoinRef = '';
+  private bcJoinRef = '';
   private session: AuthSession;
   private deviceId: string;
   private deviceName: string;
@@ -2646,11 +2650,20 @@ export class SupabaseRealtimeClient {
   public updateSession(session: AuthSession): void {
     this.session = session;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.send({
-        topic: this.joinedPgTopic,
-        event: 'access_token',
-        payload: { access_token: session.access_token },
-      });
+      if (this.joinedPgTopic) {
+        this.send({
+          topic: this.joinedPgTopic,
+          event: 'access_token',
+          payload: { access_token: session.access_token },
+        });
+      }
+      if (this.joinedBcTopic) {
+        this.send({
+          topic: this.joinedBcTopic,
+          event: 'access_token',
+          payload: { access_token: session.access_token },
+        });
+      }
     }
   }
 
@@ -2661,6 +2674,8 @@ export class SupabaseRealtimeClient {
       return;
     }
     this.cleanupSocket();
+    this.pgJoined = false;
+    this.bcJoined = false;
     this.callbacks.onStatus('connecting');
 
     const wsBase = SB_URL.replace(/^http/i, 'ws').replace(/\/+$/, '');
@@ -2679,10 +2694,9 @@ export class SupabaseRealtimeClient {
 
     this.ws.onopen = () => {
       this.reconnectAttempts = 0;
-      this.callbacks.onStatus('connected');
 
       // 1. postgres_changes on the single user_id row in ai_studio_sync
-      this.send({
+      this.pgJoinRef = this.send({
         topic: this.joinedPgTopic,
         event: 'phx_join',
         payload: {
@@ -2703,7 +2717,7 @@ export class SupabaseRealtimeClient {
       });
 
       // 2. Broadcast + Presence channel scoped by user id (fast <1s ping even if DB replication is toggled off)
-      this.send({
+      this.bcJoinRef = this.send({
         topic: this.joinedBcTopic,
         event: 'phx_join',
         payload: {
@@ -2715,12 +2729,9 @@ export class SupabaseRealtimeClient {
         },
       });
 
-      // Announce self presence
-      this.sendPresencePing();
-
       this.heartbeatTimer = setInterval(() => {
         this.send({ topic: 'phoenix', event: 'heartbeat', payload: {} });
-        this.sendPresencePing();
+        if (this.bcJoined) this.sendPresencePing();
       }, 25000);
     };
 
@@ -2729,8 +2740,38 @@ export class SupabaseRealtimeClient {
         const msg = JSON.parse(String(evt.data || '{}')) as {
           topic?: string;
           event?: string;
+          ref?: string;
           payload?: Record<string, unknown>;
         };
+        if (msg.event === 'phx_reply' && msg.payload) {
+          const ok = msg.payload.status === 'ok';
+          if (msg.ref && msg.ref === this.bcJoinRef) {
+            if (ok && !this.bcJoined) {
+              this.bcJoined = true;
+              this.callbacks.onStatus('connected');
+              this.sendPresencePing();
+            } else if (!ok && !this.pgJoined) {
+              this.callbacks.onStatus('unavailable');
+            }
+            return;
+          }
+          if (msg.ref && msg.ref === this.pgJoinRef) {
+            if (ok) {
+              this.pgJoined = true;
+              this.callbacks.onStatus('connected');
+            } else if (!this.bcJoined) {
+              this.callbacks.onStatus('unavailable');
+            }
+            return;
+          }
+        }
+        if (msg.event === 'system' && msg.payload && msg.payload.status === 'error') {
+          if (msg.topic === this.joinedPgTopic) this.pgJoined = false;
+          if (!this.bcJoined && !this.pgJoined) {
+            this.callbacks.onStatus('unavailable');
+          }
+          return;
+        }
         if (msg.event === 'postgres_changes') {
           this.callbacks.onRemoteChange({ source: 'postgres_changes' });
           return;
@@ -2792,6 +2833,8 @@ export class SupabaseRealtimeClient {
     };
 
     this.ws.onclose = () => {
+      this.pgJoined = false;
+      this.bcJoined = false;
       this.clearHeartbeat();
       if (!this.closedManually) {
         this.callbacks.onStatus('disconnected');
@@ -2871,12 +2914,14 @@ export class SupabaseRealtimeClient {
     this.callbacks.onPresenceChange(list);
   }
 
-  private send(frame: { topic: string; event: string; payload: Record<string, unknown> }): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+  private send(frame: { topic: string; event: string; payload: Record<string, unknown> }): string {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return '';
+    const ref = String(this.refCounter++);
     try {
-      this.ws.send(JSON.stringify({ ...frame, ref: String(this.refCounter++) }));
+      this.ws.send(JSON.stringify({ ...frame, ref }));
+      return ref;
     } catch {
-      // ignore send errors
+      return '';
     }
   }
 
