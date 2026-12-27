@@ -457,6 +457,72 @@ async function runTests() {
     assert.equal(m['transactions:tx_x'].deviceId, 'dev_C');
   });
 
+  // Test (viii): navigator.onLine === false with working network MUST still pull & push
+  await record('(viii) Pull-then-push succeeds when navigator.onLine is false (working fetch)', async () => {
+    memStorage.clear();
+    const { fetchSupabaseSyncRow, pushFinanceWebV1 } = await import('../src/utils/supabaseSync');
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const origFetch = globalThis.fetch;
+    let fakeRow: Record<string, unknown> | null = null;
+    let fetchCalls = 0;
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { onLine: false, userAgent: 'DummyTest' },
+    });
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      fetchCalls += 1;
+      const method = (init?.method || 'GET').toUpperCase();
+      if (method === 'GET') {
+        return new Response(JSON.stringify(fakeRow ? [fakeRow] : []), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (method === 'POST' || method === 'PATCH') {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        fakeRow = {
+          user_id: USER_ID,
+          data: body.data,
+          updated_at: new Date().toISOString(),
+        };
+        return new Response(JSON.stringify([fakeRow]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const dummySession = {
+        access_token: 'tok_dummy',
+        refresh_token: 'ref_dummy',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        user: { id: USER_ID, email: 'dummy@example.com' },
+      };
+      const local = createEmptyState();
+      local.transactions = [makeTx('tx_offline_flag', 12000, 'Works with onLine=false', '2026-12-27T08:00:00.000Z')];
+      const pulled = await fetchSupabaseSyncRow(dummySession, () => {});
+      assert.equal(pulled, null);
+      const pushed = await pushFinanceWebV1(dummySession, () => {}, local, pulled, { expectedRev: 0 });
+      assert.equal(pushed.pushedCount >= 1, true);
+      assert.equal(pushed.rev, 1);
+      assert.ok(fetchCalls >= 2, `expected real network calls, got ${fetchCalls}`);
+      const rePulled = await fetchSupabaseSyncRow(dummySession, () => {});
+      assert.ok(rePulled);
+      assert.equal(getEnvelopeMeta(rePulled).rev, 1);
+      results.push({ name: '  ↳ counts', pass: true, detail: `onLine=false, fetchCalls=${fetchCalls}, rev=${pushed.rev}, pushed=${pushed.pushedCount}` });
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origNavDesc) {
+        Object.defineProperty(globalThis, 'navigator', origNavDesc);
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator;
+      }
+    }
+  });
+
   const failed = results.filter((r) => !r.pass);
   for (const r of results) {
     console.log(`${r.pass ? 'PASS' : 'FAIL'} | ${r.name} | ${r.detail}`);

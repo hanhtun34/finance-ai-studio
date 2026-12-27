@@ -48,7 +48,6 @@ export const SettingsView: React.FC<{
   const {
     data,
     lang,
-    isOnline,
     updateSettings,
     setPin,
     disablePin,
@@ -142,10 +141,10 @@ export const SettingsView: React.FC<{
       ? getText(lang, 'syncPolling')
       : syncStatus === 'synced'
       ? lang === 'en' ? 'Synced' : 'ချိတ်ဆက်ပြီး'
-      : syncStatus === 'offline' || !isOnline
-      ? getText(lang, 'offline')
       : syncStatus === 'error'
-      ? lang === 'en' ? 'Error' : 'အမှား'
+      ? lang === 'en' ? 'Sync error' : 'Sync အမှား'
+      : syncStatus === 'offline'
+      ? lang === 'en' ? 'Network unreachable' : 'ကွန်ရက် ချိတ်ဆက်မရပါ'
       : lang === 'en' ? 'Ready' : 'အသင့်ရှိသည်';
 
   const syncBadgeTone =
@@ -159,7 +158,7 @@ export const SettingsView: React.FC<{
       ? 'bg-cyan-400/15 text-cyan-200 border-cyan-400/30'
       : syncStatus === 'conflict'
       ? 'bg-amber-500/15 text-amber-200 border-amber-400/35'
-      : syncStatus === 'error'
+      : syncStatus === 'error' || syncStatus === 'offline'
       ? 'bg-rose-500/15 text-rose-200 border-rose-400/35'
       : 'bg-slate-400/12 text-[#CBD5E1] border-slate-400/20';
 
@@ -417,8 +416,8 @@ export const SettingsView: React.FC<{
         <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-4 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className={`h-10 w-10 rounded-2xl flex items-center justify-center shrink-0 ${isOnline ? 'm3-tonal-chip' : 'bg-amber-500/16 text-amber-300'}`}>
-                <MSym name={isOnline ? 'cloud_sync' : 'cloud_off'} size={22} />
+              <div className={`h-10 w-10 rounded-2xl flex items-center justify-center shrink-0 ${syncStatus === 'error' || syncStatus === 'offline' ? 'bg-amber-500/16 text-amber-300' : 'm3-tonal-chip'}`}>
+                <MSym name={syncStatus === 'error' || syncStatus === 'offline' ? 'cloud_off' : 'cloud_sync'} size={22} />
               </div>
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-[#E8EFF8] truncate">
@@ -625,8 +624,8 @@ export const SettingsView: React.FC<{
             </div>
           )}
 
-          {/* Clear Bilingual Error Alert with Reason & Retry */}
-          {syncError && !pendingSyncConflict && (
+          {/* Clear Bilingual Error Alert with Exact Last Error & Retry */}
+          {(syncError || syncDiagnostics.lastErrorMessage) && !pendingSyncConflict && (
             <div
               className="rounded-2xl bg-rose-500/12 border border-rose-400/35 p-3 space-y-2"
               role="alert"
@@ -638,7 +637,7 @@ export const SettingsView: React.FC<{
                     <div className="text-xs font-bold text-rose-200">{syncErrorReasonLabel}</div>
                   )}
                   <p className="text-xs text-rose-100/90 leading-relaxed break-words mt-0.5">
-                    {syncError}
+                    {syncError || syncDiagnostics.lastErrorMessage}
                   </p>
                 </div>
               </div>
@@ -663,7 +662,7 @@ export const SettingsView: React.FC<{
               <button
                 type="button"
                 onClick={() => syncNow()}
-                disabled={!isOnline || syncStatus === 'syncing'}
+                disabled={syncStatus === 'syncing'}
                 className="min-h-[42px] px-3.5 rounded-xl bg-cyan-400 text-[#061220] text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
               >
                 <MSym name="sync" size={16} className={syncStatus === 'syncing' ? 'animate-spin' : ''} />
@@ -672,7 +671,7 @@ export const SettingsView: React.FC<{
               <button
                 type="button"
                 onClick={() => pullCloudBackup()}
-                disabled={!isOnline || syncStatus === 'syncing'}
+                disabled={syncStatus === 'syncing'}
                 className="min-h-[42px] px-3.5 rounded-xl bg-[#16243D] border border-slate-400/15 text-[#CBD5E1] text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
               >
                 <MSym name="download" size={16} />

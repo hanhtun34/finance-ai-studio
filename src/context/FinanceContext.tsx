@@ -432,9 +432,9 @@ function loadAndMigrateState(): AppDataState {
 export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [data, setData] = useState<AppDataState>(() => loadAndMigrateState());
   const [periodAnchor, setPeriodAnchor] = useState<Date>(() => new Date());
-  const [isOnline, setIsOnline] = useState<boolean>(() =>
-    typeof navigator !== 'undefined' ? navigator.onLine : true
-  );
+  // Never trust navigator.onLine (some webviews/browsers falsely report false while network works).
+  // Optimistically assume online and only mark offline after an actual fetch/network failure.
+  const [isOnline, setIsOnline] = useState<boolean>(true);
   const [snackbar, setSnackbar] = useState<SnackbarState | null>(null);
   const snackbarTimer = useRef<number | null>(null);
 
@@ -490,9 +490,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // Optional Supabase Account Sync (finance_web_v1)
   const [authSession, setAuthSession] = useState<AuthSession | null>(() => loadSupabaseSession());
-  const [syncStatus, setSyncStatus] = useState<SyncStatus>(
-    typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'idle'
-  );
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncDiagnostics, setSyncDiagnostics] = useState<SyncDiagnostics>(() => loadSyncDiagnostics());
   const [syncConflicts, setSyncConflicts] = useState<SyncConflict[]>([]);
@@ -514,6 +512,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const lastRealtimePullTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pushRetryCountRef = useRef(0);
   const pushRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastNetworkFailureAtRef = useRef(0);
   const syncNowRef = useRef<((opts?: { silent?: boolean; sessionOverride?: AuthSession }) => Promise<void>) | null>(null);
   const aiDecidingConflictRef = useRef<string | null>(null);
   const recentRequestIdsRef = useRef<Set<string>>(new Set());
@@ -521,6 +520,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const clearPushRetry = useCallback(() => {
     pushRetryCountRef.current = 0;
+    lastNetworkFailureAtRef.current = 0;
     if (pushRetryTimerRef.current) {
       clearTimeout(pushRetryTimerRef.current);
       pushRetryTimerRef.current = null;
@@ -530,14 +530,13 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const schedulePushRetry = useCallback((reason: string, sessionOverride?: AuthSession) => {
     const nonRetryable = reason === 'auth' || reason === 'oversight' || reason === 'conflict' || reason === 'format' || reason === 'config';
     if (nonRetryable) return;
-    const delays = [2000, 5000, 10000, 20000];
-    const attempt = pushRetryCountRef.current;
-    if (attempt >= delays.length) return;
-    pushRetryCountRef.current = attempt + 1;
+    const delays = [2000, 5000, 10000, 20000, 30000];
+    const attempt = Math.min(pushRetryCountRef.current, delays.length - 1);
+    pushRetryCountRef.current += 1;
     if (pushRetryTimerRef.current) clearTimeout(pushRetryTimerRef.current);
     pushRetryTimerRef.current = setTimeout(() => {
       pushRetryTimerRef.current = null;
-      if (!syncInFlightRef.current && dataRef.current.syncQueue.length > 0 && navigator.onLine) {
+      if (!syncInFlightRef.current && dataRef.current.syncQueue.length > 0) {
         void syncNowRef.current?.({ silent: true, sessionOverride });
       }
     }, delays[attempt]);
@@ -575,21 +574,17 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [data]);
 
-  // Online / Offline listener
+  // Browser 'online' event is treated only as a helpful hint to reset backoff and retry immediately.
+  // We intentionally ignore browser 'offline' events because some browsers falsely report offline while network works.
   useEffect(() => {
     const handleOnline = () => {
+      lastNetworkFailureAtRef.current = 0;
       setIsOnline(true);
       setSyncStatus((prev) => (prev === 'offline' ? 'idle' : prev));
     };
-    const handleOffline = () => {
-      setIsOnline(false);
-      setSyncStatus('offline');
-    };
     window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
     return () => {
       window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
     };
   }, []);
 
@@ -785,7 +780,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         req,
         data.settings.oversightMode || 'enforce',
         lang,
-        isOnline,
+        true,
         getActiveNovaKey(),
         (pendingEntry) => {
           setData((prev) => ({
@@ -807,7 +802,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
       return decision;
     },
-    [data.settings.oversightMode, lang, isOnline, getActiveNovaKey]
+    [data.settings.oversightMode, lang, getActiveNovaKey]
   );
 
   const clearOversightLog = useCallback(() => {
@@ -2696,11 +2691,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const idleLiveStatus = useCallback((): SyncStatus => {
-    if (!isOnline) return 'offline';
     if (realtimeConnectedRef.current) return 'live';
     if (authSession) return 'polling';
     return 'synced';
-  }, [authSession, isOnline]);
+  }, [authSession]);
 
   const applyConflictChoiceInternal = useCallback(
     async (
@@ -2710,11 +2704,6 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ): Promise<{ ok: boolean; error?: string }> => {
       if (!authSession) {
         return { ok: false, error: tr('ဖြေရှင်းရန် အကောင့်မဝင်ရသေးပါ။', 'Not signed in.') };
-      }
-      if (!isOnline) {
-        const msg = tr('အင်တာနက် မရှိပါ။', 'You are offline.');
-        showSnackbar(msg, 'error');
-        return { ok: false, error: msg };
       }
 
       const currentLocal = dataRef.current;
@@ -2913,7 +2902,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       showSnackbar(successToast, 'success');
       return { ok: true };
     },
-    [appendHistory, authSession, idleLiveStatus, isOnline, notifyRemoteBroadcast, showSnackbar, tr]
+    [appendHistory, authSession, idleLiveStatus, notifyRemoteBroadcast, showSnackbar, tr]
   );
 
   const triggerConflictDialog = useCallback(
@@ -3086,20 +3075,6 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }));
         return { ok: false, error: msg };
       }
-      if (!isOnline) {
-        if (silent) return { ok: false };
-        const msg = tr('အင်တာနက် မရှိပါ။', 'You are offline.');
-        setSyncStatus('offline');
-        setSyncError(msg);
-        setSyncDiagnostics((prev) => ({
-          ...prev,
-          lastAction: actionTag,
-          lastErrorReason: 'network',
-          lastErrorMessage: msg,
-          updatedAt: new Date().toISOString(),
-        }));
-        return { ok: false, error: msg };
-      }
 
       if (!silent) {
         const ov = await runOversightCheck({
@@ -3131,6 +3106,8 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       try {
         const row = await fetchSupabaseSyncRow(session, (next) => setAuthSession(next));
+        lastNetworkFailureAtRef.current = 0;
+        setIsOnline(true);
         const remoteMeta = getEnvelopeMeta(row);
         lastRemoteRowRef.current = row;
         const plan = evaluateSyncPlan(dataRef.current, row, session.user.id, trigger);
@@ -3452,6 +3429,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: true, conflictCount: 0, pulledCount: 0 };
       } catch (e) {
         const classified = classifySyncError(e, lang);
+        if (classified.reason === 'network') {
+          lastNetworkFailureAtRef.current = Date.now();
+          setIsOnline(false);
+        }
         setSyncStatus('error');
         setSyncError(classified.message);
         setSyncDiagnostics((prev) => ({
@@ -3470,7 +3451,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         syncInFlightRef.current = false;
       }
     },
-    [authSession, clearPushRetry, idleLiveStatus, isOnline, lang, notifyRemoteBroadcast, runOversightCheck, schedulePushRetry, showSnackbar, tr, triggerConflictDialog]
+    [authSession, clearPushRetry, idleLiveStatus, lang, notifyRemoteBroadcast, runOversightCheck, schedulePushRetry, showSnackbar, tr, triggerConflictDialog]
   );
 
   const registerSyncAccount = useCallback(
@@ -3490,13 +3471,11 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setSyncStatus('idle');
         setSyncError(null);
         showSnackbar(tr('Supabase အကောင့် ဖန်တီးပြီးပါပြီ', 'Supabase account created'), 'success');
-        if (isOnline) {
-          void pullCloudBackup(res.session, 'login', { pushPendingAfter: true });
-        }
+        void pullCloudBackup(res.session, 'login', { pushPendingAfter: true });
       }
       return { ok: true, message: res.message };
     },
-    [isOnline, pullCloudBackup, showSnackbar, updateSettings, tr]
+    [pullCloudBackup, showSnackbar, updateSettings, tr]
   );
 
   const loginSyncAccount = useCallback(
@@ -3504,18 +3483,18 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const res = await supabaseSignAuth(email, password, false);
       if (!res.ok || !res.session) return { ok: false, error: res.error };
       setAuthSession(res.session);
+      setIsOnline(true);
+      lastNetworkFailureAtRef.current = 0;
       updateSettings({
         syncAccountEmail: res.session.user.email || email,
         syncAccountName: dataRef.current.settings.syncAccountName || email.split('@')[0],
       });
       setSyncError(null);
       showSnackbar(tr('Supabase အကောင့် ဝင်ရောက်ပြီးပါပြီ — ဒေတာ စစ်ဆေးနေသည်...', 'Signed in — checking your cloud records...'), 'success');
-      if (isOnline) {
-        void pullCloudBackup(res.session, 'login', { pushPendingAfter: true });
-      }
+      void pullCloudBackup(res.session, 'login', { pushPendingAfter: true });
       return { ok: true };
     },
-    [isOnline, pullCloudBackup, showSnackbar, updateSettings, tr]
+    [pullCloudBackup, showSnackbar, updateSettings, tr]
   );
 
   const logoutSyncAccount = useCallback(async () => {
@@ -3530,7 +3509,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setPendingSyncConflict(null);
     setSyncConflictSheetOpen(false);
     setSyncError(null);
-    setSyncStatus(isOnline ? 'idle' : 'offline');
+    setSyncStatus('idle');
     setSyncDiagnostics((prev) => ({
       ...prev,
       mode: 'idle',
@@ -3538,7 +3517,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       onlineDevices: [],
     }));
     showSnackbar(tr('အကောင့်မှ ထွက်လိုက်ပါပြီ', 'Signed out'));
-  }, [authSession, clearPushRetry, isOnline, showSnackbar, tr]);
+  }, [authSession, clearPushRetry, showSnackbar, tr]);
 
   // Check Supabase config status on mount
   useEffect(() => {
@@ -3560,12 +3539,13 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   // Auto-pull (and push any pending local edits) once on app boot when an active Supabase session is already saved
+  // Regardless of navigator.onLine — always attempt real network sync.
   useEffect(() => {
     if (autoPulledBootRef.current) return;
-    if (!authSession || !isOnline) return;
+    if (!authSession) return;
     autoPulledBootRef.current = true;
     void pullCloudBackup(authSession, 'login', { pushPendingAfter: true });
-  }, [authSession, isOnline, pullCloudBackup]);
+  }, [authSession, pullCloudBackup]);
 
   // Smart single-copy sync: CAS expectedRev check, auto-handles empty/identical/one-side-changed,
   // invokes AI conflict decision on real conflict, and broadcasts live updates to other devices/tabs.
@@ -3574,20 +3554,6 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const activeSession = opts?.sessionOverride || authSession;
     if (!activeSession) return;
     if (!silent) clearPushRetry();
-    if (!isOnline) {
-      if (silent) return;
-      const msg = tr('အင်တာနက် မရှိပါ။', 'You are offline.');
-      setSyncStatus('offline');
-      setSyncError(msg);
-      setSyncDiagnostics((prev) => ({
-        ...prev,
-        lastAction: 'sync',
-        lastErrorReason: 'network',
-        lastErrorMessage: msg,
-        updatedAt: new Date().toISOString(),
-      }));
-      return;
-    }
 
     if (!silent) {
       const ov = await runOversightCheck({
@@ -3617,6 +3583,8 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
     try {
       const latestRow = await fetchSupabaseSyncRow(activeSession, (next) => setAuthSession(next));
+      lastNetworkFailureAtRef.current = 0;
+      setIsOnline(true);
       const latestMeta = getEnvelopeMeta(latestRow);
       lastRemoteRowRef.current = latestRow;
       const plan = evaluateSyncPlan(dataRef.current, latestRow, activeSession.user.id, 'sync');
@@ -3847,6 +3815,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
       const classified = classifySyncError(err, lang);
+      if (classified.reason === 'network') {
+        lastNetworkFailureAtRef.current = Date.now();
+        setIsOnline(false);
+      }
       setSyncStatus('error');
       setSyncError(classified.message);
       setSyncDiagnostics((prev) => ({
@@ -3863,7 +3835,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     } finally {
       syncInFlightRef.current = false;
     }
-  }, [authSession, clearPushRetry, idleLiveStatus, isOnline, lang, notifyRemoteBroadcast, runOversightCheck, schedulePushRetry, showSnackbar, tr, triggerConflictDialog]);
+  }, [authSession, clearPushRetry, idleLiveStatus, lang, notifyRemoteBroadcast, runOversightCheck, schedulePushRetry, showSnackbar, tr, triggerConflictDialog]);
 
   useEffect(() => {
     syncNowRef.current = syncNow;
@@ -3873,11 +3845,6 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (choice: SyncResolutionChoice): Promise<{ ok: boolean; error?: string }> => {
       if (!authSession || !pendingSyncConflict) {
         return { ok: false, error: tr('ဖြေရှင်းရန် ပဋိပက္ခ မရှိပါ။', 'No pending conflict.') };
-      }
-      if (!isOnline) {
-        const msg = tr('အင်တာနက် မရှိပါ။', 'You are offline.');
-        showSnackbar(msg, 'error');
-        return { ok: false, error: msg };
       }
       if (syncConflictBusy || syncInFlightRef.current) {
         return { ok: false, error: tr('လုပ်ဆောင်နေဆဲ ဖြစ်ပါသည်...', 'Already processing...') };
@@ -3899,18 +3866,16 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         syncInFlightRef.current = false;
       }
     },
-    [applyConflictChoiceInternal, authSession, isOnline, lang, pendingSyncConflict, showSnackbar, syncConflictBusy, tr]
+    [applyConflictChoiceInternal, authSession, lang, pendingSyncConflict, showSnackbar, syncConflictBusy, tr]
   );
 
   // --- LIVE REALTIME (WebSocket postgres_changes + broadcast + presence) ---
+  // Always connect when signed in; never gate on navigator.onLine.
   useEffect(() => {
-    if (!authSession || !isOnline) {
+    if (!authSession) {
       realtimeClientRef.current?.disconnect();
       realtimeClientRef.current = null;
       realtimeConnectedRef.current = false;
-      if (!isOnline) {
-        setSyncDiagnostics((prev) => ({ ...prev, mode: 'offline', realtimeStatus: 'disconnected' }));
-      }
       return;
     }
 
@@ -3961,18 +3926,23 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authSession?.user.id, authSession?.access_token, isOnline]);
+  }, [authSession?.user.id, authSession?.access_token]);
 
-  // --- FALLBACK POLLING (every 8s while visible) + FOCUS / VISIBILITY / ONLINE RESYNC ---
+  // --- FALLBACK POLLING (every 8s while visible; re-attempts every 20s after network error) + FOCUS / VISIBILITY / ONLINE RESYNC ---
   useEffect(() => {
-    if (!authSession || !isOnline) return;
+    if (!authSession) return;
 
-    const triggerSilentSync = (reason: SyncConflictTrigger) => {
+    const triggerSilentSync = (reason: SyncConflictTrigger, force = false) => {
       if (syncInFlightRef.current || pendingSyncConflict) return;
+      // After a real network failure, back off automatic background polls to every 20s
+      // while allowing focus/visibility/online events to retry immediately.
+      if (!force && lastNetworkFailureAtRef.current > 0 && Date.now() - lastNetworkFailureAtRef.current < 20000) {
+        return;
+      }
       if (dataRef.current.syncQueue.length > 0) {
         void syncNow({ silent: true });
       } else {
-        void pullCloudBackup(authSession, reason, { silent: true });
+        void pullCloudBackup(authSession, reason, { silent: true, pushPendingAfter: true });
       }
     };
 
@@ -3982,11 +3952,11 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     }, 8000);
 
-    const onFocus = () => triggerSilentSync('poll');
+    const onFocus = () => triggerSilentSync('poll', true);
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') triggerSilentSync('poll');
+      if (document.visibilityState === 'visible') triggerSilentSync('poll', true);
     };
-    const onOnline = () => triggerSilentSync('poll');
+    const onOnline = () => triggerSilentSync('poll', true);
 
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
@@ -3997,11 +3967,11 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('online', onOnline);
     };
-  }, [authSession, isOnline, pendingSyncConflict, pullCloudBackup, syncNow]);
+  }, [authSession, pendingSyncConflict, pullCloudBackup, syncNow]);
 
-  // --- DEBOUNCED AUTO-PUSH (1.2s) + OFFLINE OUTBOX FLUSH ON RECONNECT ---
+  // --- DEBOUNCED AUTO-PUSH (1.2s) ---
   useEffect(() => {
-    if (!authSession || !isOnline || pendingSyncConflict || isApplyingRemoteRef.current) return;
+    if (!authSession || pendingSyncConflict || isApplyingRemoteRef.current) return;
     if (data.syncQueue.length === 0) return;
 
     if (lastDebouncedPushTimerRef.current) {
@@ -4018,7 +3988,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         clearTimeout(lastDebouncedPushTimerRef.current);
       }
     };
-  }, [authSession, data.syncQueue.length, isOnline, pendingSyncConflict, syncNow]);
+  }, [authSession, data.syncQueue.length, pendingSyncConflict, syncNow]);
 
   // --- SAME-BROWSER TAB SYNC (BroadcastChannel + storage event) ---
   useEffect(() => {
@@ -4032,7 +4002,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           const msg = ev.data as { type?: string; deviceId?: string; mutationId?: string } | null;
           if (!msg || msg.type !== 'ngwe_sync_updated') return;
           if (msg.mutationId && isLocalMutationId(msg.mutationId)) return;
-          if (authSession && isOnline && !syncInFlightRef.current && !pendingSyncConflict) {
+          if (authSession && !syncInFlightRef.current && !pendingSyncConflict) {
             void pullCloudBackup(authSession, 'realtime', { silent: true });
           }
         };
@@ -4068,7 +4038,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (broadcastChannelRef.current === bc) broadcastChannelRef.current = null;
       }
     };
-  }, [authSession, isOnline, pendingSyncConflict, pullCloudBackup]);
+  }, [authSession, pendingSyncConflict, pullCloudBackup]);
 
   const resolveSyncConflict = useCallback(
     (conflict: SyncConflict, choice: 'local' | 'remote') => {

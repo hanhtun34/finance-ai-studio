@@ -3,7 +3,7 @@ import App from './App.tsx';
 import './index.css';
 import { applyAppIconToDocument, getStoredAppIconId } from './utils/appIcons';
 
-const ACTIVE_CACHE = 'ngwe-sayin-finance-v30';
+const ACTIVE_CACHE = 'ngwe-sayin-finance-v31';
 
 applyAppIconToDocument(getStoredAppIconId());
 
