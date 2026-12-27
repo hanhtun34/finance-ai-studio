@@ -195,7 +195,7 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
         <div className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 p-4">
           <div className="text-xs text-[#9BB0C9]">{getText(lang, 'incomeComparison')}</div>
           <div className="text-lg font-bold text-emerald-400 tabular-nums mt-1">{fmtMoney(periodIncome)}</div>
-          <div className="text-[11px] text-[#9BB0C9] mt-1 flex items-center gap-1 tabular-nums">
+          <div className="text-xs text-[#B4C6DC] mt-1 flex items-center gap-1 tabular-nums">
             <MSym
               name={incDelta >= 0 ? 'north_east' : 'south_east'}
               size={14}
@@ -207,7 +207,7 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
         <div className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 p-4">
           <div className="text-xs text-[#9BB0C9]">{getText(lang, 'expenseComparison')}</div>
           <div className="text-lg font-bold text-rose-400 tabular-nums mt-1">{fmtMoney(periodExpense)}</div>
-          <div className="text-[11px] text-[#9BB0C9] mt-1 flex items-center gap-1 tabular-nums">
+          <div className="text-xs text-[#B4C6DC] mt-1 flex items-center gap-1 tabular-nums">
             <MSym
               name={expDelta > 0 ? 'north_east' : 'south_east'}
               size={14}
@@ -221,7 +221,7 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
           <div className={`text-lg font-bold tabular-nums mt-1 ${getAmountToneClass(netCurr, 'text-emerald-400', 'text-[#CBD5E1]')}`}>
             {fmtMoney(netCurr, true)}
           </div>
-          <div className="text-[11px] text-[#9BB0C9] mt-1 tabular-nums">
+          <div className="text-xs text-[#B4C6DC] mt-1 tabular-nums">
             {lang === 'en' ? `Prev: ${fmtMoney(netPrev, true)}` : `ယခင်ကာလ: ${fmtMoney(netPrev, true)}`}
           </div>
         </div>
@@ -231,7 +231,7 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
       <section className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-4 sm:p-5 overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <h2 className="text-sm font-semibold text-[#E8EFF8]">{getText(lang, 'monthlyBarTitle')}</h2>
-          <div className="flex items-center gap-3 text-[11px] text-[#CBD5E1] shrink-0">
+          <div className="flex items-center gap-3 text-xs text-[#CBD5E1] shrink-0">
             <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
               <span className="w-2.5 h-2.5 rounded-xs inline-block" style={{ backgroundColor: 'var(--income)' }} />
               {getText(lang, 'income')}
@@ -324,7 +324,7 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
                 </PieChart>
               </ResponsiveContainer>
               <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none px-4 text-center">
-                <span className="text-[10.5px] font-medium text-[#9BB0C9] leading-tight">
+                <span className="text-xs font-medium text-[#B4C6DC] leading-tight">
                   {lang === 'en' ? 'Total Spent' : 'စုစုပေါင်း'}
                 </span>
                 <span className="text-[13px] sm:text-sm font-bold text-[#F1F5F9] tabular-nums leading-snug mt-0.5 max-w-[116px] break-words">

@@ -57,6 +57,7 @@ export const TransactionFormSheet: React.FC<{
     duplicateTransactionToday,
     deleteTransaction,
     saveTag,
+    remoteUpdateNotice,
   } = useFinance();
 
   const fmtMoney = (n: number) => formatMoney(n, lang);
@@ -81,13 +82,31 @@ export const TransactionFormSheet: React.FC<{
   } | null>(null);
   const clientRequestIdRef = useRef<string>('');
   const savingRef = useRef(false);
+  const wasOpenRef = useRef(false);
+  const lastEditIdRef = useRef<string | null>(null);
+  const openRemoteCountRef = useRef<number>(0);
+  const [remoteStaleWhileOpen, setRemoteStaleWhileOpen] = useState(false);
 
   // Hidden-until-tapped chooser sheets
   const [pickerOpen, setPickerOpen] = useState<null | 'type' | 'wallet' | 'toWallet' | 'category' | 'date' | 'tags'>(null);
   const [newTagName, setNewTagName] = useState('');
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      lastEditIdRef.current = null;
+      setRemoteStaleWhileOpen(false);
+      return;
+    }
+    const nextEditId = editingTx?.id || null;
+    if (wasOpenRef.current && lastEditIdRef.current === nextEditId) {
+      return;
+    }
+    wasOpenRef.current = true;
+    lastEditIdRef.current = nextEditId;
+    openRemoteCountRef.current = remoteUpdateNotice?.count ?? 0;
+    setRemoteStaleWhileOpen(false);
+
     setError(null);
     setPickerOpen(null);
     setCalcOpen(false);
@@ -125,7 +144,14 @@ export const TransactionFormSheet: React.FC<{
       setNote(preset?.note || '');
       setTagIds(preset?.tagIds || []);
     }
-  }, [open, editingTx, preset, data.wallets, data.categories, entryMemory]);
+  }, [open, editingTx, preset, data.wallets, data.categories, entryMemory, remoteUpdateNotice?.count]);
+
+  useEffect(() => {
+    if (!open || !remoteUpdateNotice) return;
+    if (remoteUpdateNotice.count > openRemoteCountRef.current) {
+      setRemoteStaleWhileOpen(true);
+    }
+  }, [open, remoteUpdateNotice]);
 
   const selectedWallet = data.wallets.find((w) => w.id === walletId);
   const selectedToWallet = data.wallets.find((w) => w.id === toWalletId);
@@ -275,6 +301,15 @@ export const TransactionFormSheet: React.FC<{
         }
       >
         <form onSubmit={handleSubmit} className="space-y-3.5">
+          {remoteStaleWhileOpen && (
+            <div className="rounded-2xl bg-amber-500/14 border border-amber-400/40 px-3 py-2.5 flex items-start gap-2 text-xs text-amber-100" role="status">
+              <MSym name="sync" size={16} className="text-amber-300 shrink-0 mt-0.5" />
+              <div className="min-w-0 leading-snug">
+                {getText(lang, 'syncEditFormStale')}
+              </div>
+            </div>
+          )}
+
           {!editingTx && onOpenReceiptScan && (
             <button
               type="button"
@@ -291,7 +326,7 @@ export const TransactionFormSheet: React.FC<{
 
           {/* Amount input with tap-to-open Calculator keypad */}
           <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-3 focus-within:border-cyan-400/60 transition-colors">
-            <label className="block text-[11px] text-[#9BB0C9] mb-1">
+            <label className="block text-xs text-[#9BB0C9] mb-1">
               {lang === 'en' ? 'Amount (Ks) *' : 'ပမာဏ (ကျပ်) *'}
             </label>
             <div className="flex items-center gap-2">

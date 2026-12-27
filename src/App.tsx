@@ -138,7 +138,10 @@ const AppShell: React.FC = () => {
 
   // Profile sheet state
   const [profileOpen, setProfileOpen] = useState(false);
-  const profileLabel = data.settings.profileName?.trim() || data.settings.syncAccountName?.trim() || getText(lang, 'appSubtitle');
+  const profileLabel =
+    data.settings.profileName?.trim() ||
+    data.settings.syncAccountName?.trim() ||
+    (lang === 'en' ? 'Personal Account' : 'ကိုယ်ပိုင် အကောင့်');
 
   const handleNavigate = (tab: MainTab, section?: SubSection) => {
     setActiveTab(tab);
@@ -249,9 +252,9 @@ const AppShell: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-[#08101E] text-[#E8EFF8] flex flex-col lg:flex-row overflow-x-clip">
-      {/* Desktop Sidebar Rail */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-[272px] lg:shrink-0 lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto bg-[#0B1526] border-r border-slate-400/12 px-4 py-6">
-        <div className="px-1 mb-6">
+      {/* Desktop Sidebar Rail (fixed to viewport so it never scrolls off) */}
+      <aside className="hidden lg:flex lg:flex-col lg:fixed lg:inset-y-0 lg:left-0 lg:w-[272px] lg:h-[100dvh] lg:z-30 bg-[#0B1526] border-r border-slate-400/14 px-4 py-5">
+        <div className="px-1 mb-5 shrink-0">
           <div className="flex items-center justify-between gap-2 px-1">
             <div className="text-lg font-extrabold tracking-tight text-[#F1F5F9] whitespace-nowrap truncate">
               {getText(lang, 'appName')}
@@ -264,7 +267,7 @@ const AppShell: React.FC = () => {
             >
               <Bell size={20} />
               {notifications.length > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center leading-none tabular-nums">
+                <span className="absolute -top-1.5 -right-1.5 min-w-[20px] h-[20px] px-1 rounded-full bg-rose-500 text-white text-xs font-bold flex items-center justify-center leading-none tabular-nums">
                   {notifications.length > 9 ? '9+' : notifications.length}
                 </span>
               )}
@@ -273,7 +276,7 @@ const AppShell: React.FC = () => {
           <button
             type="button"
             onClick={() => setProfileOpen(true)}
-            className="mt-3 w-full p-2.5 rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/45 flex items-center gap-2.5 text-left transition-colors"
+            className="mt-3 w-full p-2.5 rounded-2xl bg-[#0F1A2E] border border-slate-400/14 hover:border-cyan-400/45 flex items-center gap-2.5 text-left transition-colors"
           >
             <AvatarDisplay
               avatarType={data.settings.avatarType}
@@ -285,18 +288,18 @@ const AppShell: React.FC = () => {
               roundedClass="rounded-xl"
             />
             <div className="min-w-0 flex-1 pr-0.5">
-              <div className="text-[11.5px] font-semibold text-[#E8EFF8] leading-snug whitespace-normal break-words">
+              <div className="text-[13px] font-semibold text-[#F1F5F9] leading-snug truncate">
                 {profileLabel}
               </div>
-              <div className="text-[10.5px] text-cyan-300/95 leading-snug mt-0.5 whitespace-normal">
-                {lang === 'en' ? 'Change Avatar' : 'Avatar ပြောင်းရန်'}
+              <div className="text-xs text-cyan-300 leading-snug mt-0.5 whitespace-nowrap">
+                {lang === 'en' ? 'Change Photo' : 'ပရိုဖိုင်ပုံ ပြောင်းရန်'}
               </div>
             </div>
-            <MSym name="chevron_right" size={16} className="text-cyan-300/70 shrink-0" />
+            <MSym name="chevron_right" size={16} className="text-cyan-300/80 shrink-0" />
           </button>
         </div>
 
-        <nav className="space-y-1 flex-1">
+        <nav className="space-y-1 flex-1 overflow-y-auto min-h-0 pr-0.5">
           {NAV_ITEMS.map((item) => {
             const active = activeTab === item.id && !subSection;
             return (
@@ -305,7 +308,7 @@ const AppShell: React.FC = () => {
                 type="button"
                 onClick={() => handleNavigate(item.id)}
                 className={`m3-rail-item m3-state-layer w-full min-h-[48px] px-4 flex items-center gap-3 text-sm whitespace-nowrap ${
-                  active ? 'm3-rail-item-active font-semibold' : 'font-medium'
+                  active ? 'm3-rail-item-active font-semibold' : 'font-medium text-[#D1DEEE]'
                 }`}
               >
                 <MSym name={item.icon} size={22} filled={active} />
@@ -314,23 +317,21 @@ const AppShell: React.FC = () => {
             );
           })}
 
-          <div className="pt-5 mt-5 border-t border-slate-400/10 space-y-1">
+          <div className="pt-4 mt-4 border-t border-slate-400/12 space-y-1">
             {(
               [
                 ['budgets', 'budgets'],
                 ['recurring', 'recurring'],
                 ['debts', 'debts'],
                 ['savings', 'savingsGoals'],
-                ['history', 'history'],
-                ['oversight', 'securityOversight'],
               ] as Array<[Exclude<SubSection, null>, StringKey]>
             ).map(([sec, key]) => (
               <button
                 key={sec}
                 type="button"
                 onClick={() => handleNavigate('settings', sec)}
-                className={`w-full min-h-[38px] px-3.5 py-2 rounded-xl text-left text-[11.5px] leading-snug font-medium transition-colors whitespace-normal break-words ${
-                  subSection === sec ? 'bg-cyan-400/12 text-cyan-200' : 'text-[#9BB0C9] hover:text-[#E8EFF8] hover:bg-[#13223D]/70'
+                className={`w-full min-h-[40px] px-3.5 py-2 rounded-xl text-left text-[13px] leading-snug font-medium transition-colors whitespace-normal break-words ${
+                  subSection === sec ? 'bg-cyan-400/14 text-cyan-200' : 'text-[#C2D2E6] hover:text-[#F1F5F9] hover:bg-[#13223D]/80'
                 }`}
               >
                 {getText(lang, key)}
@@ -339,18 +340,11 @@ const AppShell: React.FC = () => {
           </div>
         </nav>
 
-        <div className="space-y-2 pt-4 border-t border-slate-400/10">
-          <button
-            type="button"
-            onClick={() => setReceiptOpen(true)}
-            className="m3-tonal-chip m3-state-layer w-full min-h-[42px] rounded-full text-xs font-semibold flex items-center justify-center gap-2"
-          >
-            <MSym name="document_scanner" size={20} /> {getText(lang, 'receiptScan')}
-          </button>
+        <div className="pt-4 mt-3 border-t border-slate-400/12 shrink-0">
           <button
             type="button"
             onClick={() => openNewTx()}
-            className="m3-state-layer w-full min-h-[44px] rounded-full bg-cyan-400 text-[#061220] text-sm font-semibold flex items-center justify-center gap-2 hover:bg-cyan-300"
+            className="m3-state-layer w-full min-h-[46px] rounded-full bg-cyan-400 text-[#061220] text-sm font-semibold flex items-center justify-center gap-2 hover:bg-cyan-300"
           >
             <MSym name="add" size={22} /> {getText(lang, 'addRecord')}
           </button>
@@ -358,7 +352,7 @@ const AppShell: React.FC = () => {
       </aside>
 
       {/* Main Workspace */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 lg:pl-[272px]">
         {/* Compact Mobile Top Header */}
         <header className="lg:hidden sticky top-0 z-30 h-14 px-4 bg-[#08101E]/90 backdrop-blur-md border-b border-slate-400/10 flex items-center justify-between gap-2">
           <span className="text-base font-extrabold text-[#F1F5F9] tracking-tight whitespace-nowrap truncate">
@@ -366,7 +360,7 @@ const AppShell: React.FC = () => {
           </span>
           <div className="flex items-center gap-2 shrink-0">
             {!isOnline && (
-              <span className="flex items-center gap-1 text-[11px] font-medium text-amber-300 whitespace-nowrap shrink-0">
+              <span className="flex items-center gap-1 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
                 <MSym name="wifi_off" size={14} /> {getText(lang, 'offline')}
                 {data.syncQueue.length > 0 ? ` (${data.syncQueue.length})` : ''}
               </span>
@@ -379,7 +373,7 @@ const AppShell: React.FC = () => {
             >
               <Bell size={20} />
               {notifications.length > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center leading-none tabular-nums">
+                <span className="absolute -top-1.5 -right-1.5 min-w-[20px] h-[20px] px-1 rounded-full bg-rose-500 text-white text-xs font-bold flex items-center justify-center leading-none tabular-nums">
                   {notifications.length > 9 ? '9+' : notifications.length}
                 </span>
               )}
@@ -414,7 +408,7 @@ const AppShell: React.FC = () => {
         )}
 
         {/* Content Viewport */}
-        <main className="app-main-content flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-4 sm:py-6 pb-48 lg:pb-28 min-w-0">
+        <main className="app-main-content flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-4 sm:py-6 pb-56 lg:pb-36 min-w-0">
           {renderMainContent()}
         </main>
       </div>
@@ -422,10 +416,10 @@ const AppShell: React.FC = () => {
       {/* Desktop Always-Visible Quick Action Bar (Income / Expense / Transfer) */}
       <div
         data-quick-action-bar="desktop"
-        className="hidden lg:flex fixed bottom-5 left-[272px] right-0 justify-center z-40 pointer-events-none px-4"
+        className="desktop-action-scrim hidden lg:flex fixed bottom-0 left-[272px] right-0 justify-center z-40 pointer-events-none px-4 pt-6 pb-5"
       >
         <div
-          className="pointer-events-auto flex items-center gap-2 p-1.5 rounded-full bg-[#0C1729]/95 backdrop-blur-md border border-slate-400/15 shadow-lg shadow-black/35"
+          className="pointer-events-auto flex items-center gap-2 p-1.5 rounded-full bg-[#0C1729]/95 backdrop-blur-xl border border-slate-400/20 shadow-xl shadow-black/45"
           role="group"
           aria-label={getText(lang, 'addRecord')}
         >
@@ -523,7 +517,7 @@ const AppShell: React.FC = () => {
                 <MSym name={item.icon} size={24} filled={active} />
               </div>
               <span
-                className={`text-[10px] leading-[1.15] text-center whitespace-normal break-words max-w-full ${
+                className={`text-xs leading-[1.2] text-center whitespace-normal break-words max-w-full ${
                   active ? 'font-semibold' : 'font-medium'
                 }`}
               >

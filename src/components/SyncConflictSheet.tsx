@@ -11,7 +11,7 @@ const WalletPreviewRow: React.FC<{
 }> = ({ preview, lang }) => {
   if (preview.walletBalances.length === 0) return null;
   return (
-    <div className="mt-2 pt-2 border-t border-slate-400/12 grid grid-cols-2 gap-x-2.5 gap-y-1 text-[11px]">
+    <div className="mt-2 pt-2 border-t border-slate-400/12 grid grid-cols-2 gap-x-2.5 gap-y-1 text-xs">
       {preview.walletBalances.map((w) => (
         <div key={w.id} className="flex items-center justify-between gap-1 min-w-0">
           <span className="text-[#9BB0C9] truncate">{w.name}</span>
@@ -52,7 +52,14 @@ export const SyncConflictSheet: React.FC = () => {
 
   if (!pendingSyncConflict) return null;
 
-  const { local, cloud, merged } = pendingSyncConflict;
+  const { local, cloud, merged, aiStatus, aiDecision } = pendingSyncConflict;
+
+  const recommendedChoice: SyncResolutionChoice =
+    aiDecision?.decision === 'use_cloud'
+      ? 'cloud'
+      : aiDecision?.decision === 'keep_device'
+      ? 'local'
+      : 'merge';
 
   const fmtTime = (iso: string | null) => {
     if (!iso) return lang === 'en' ? 'Unknown' : 'မသိရှိပါ';
@@ -60,7 +67,7 @@ export const SyncConflictSheet: React.FC = () => {
   };
 
   const handleChoose = async (choice: SyncResolutionChoice) => {
-    if (syncConflictBusy) return;
+    if (syncConflictBusy || aiStatus === 'deciding') return;
     if (choice === 'cloud' || choice === 'local') {
       setConfirmChoice(choice);
       return;
@@ -81,12 +88,27 @@ export const SyncConflictSheet: React.FC = () => {
         return lang === 'en' ? 'On sign-in pull' : 'အကောင့်ဝင်ချိန် ဆွဲယူမှု';
       case 'pull':
         return lang === 'en' ? 'On cloud pull' : 'Cloud မှ ဆွဲယူချိန်';
+      case 'realtime':
+        return lang === 'en' ? 'Live update conflict' : 'Live update ပဋိပက္ခ';
+      case 'poll':
+        return lang === 'en' ? 'Background sync conflict' : 'နောက်ကွယ် Sync ပဋိပက္ခ';
       case 'push_conflict':
         return lang === 'en' ? 'Cloud changed before push' : 'မပို့မီ Cloud ပြောင်းလဲသွားသည်';
       default:
         return lang === 'en' ? 'On Sync now' : 'Sync now ချိန်';
     }
   })();
+
+  const aiDecisionTitle = (d: SyncResolutionChoice) => {
+    if (d === 'cloud') return lang === 'en' ? 'Use cloud' : 'Cloud ကယူမည်';
+    if (d === 'local') return lang === 'en' ? 'Keep this device' : 'ဒီဖုန်းကဟာ ထားမည်';
+    return lang === 'en' ? 'Merge' : 'ပေါင်းမည် (Merge)';
+  };
+
+  const overlapCount =
+    pendingSyncConflict.conflictSummary?.overlappingCount ??
+    pendingSyncConflict.overlappingIds?.length ??
+    0;
 
   return (
     <>
@@ -110,22 +132,76 @@ export const SyncConflictSheet: React.FC = () => {
               </div>
               <p className="text-amber-100/85 mt-0.5">
                 {lang === 'en'
-                  ? 'Nothing has been changed yet. Pick one option below — the result is saved to the single finance_web_v1 copy.'
-                  : 'မည်သည့်ဒေတာမျှ မပြောင်းသေးပါ။ အောက်ပါ တစ်ခုကို ရွေးချယ်ပါ — finance_web_v1 တစောင်တည်းသို့သာ သိမ်းဆည်းပါမည်။'}
+                  ? 'Nothing has been overwritten yet. Saved to the single finance_web_v1 copy.'
+                  : 'မည်သည့်ဒေတာမျှ မပြောင်းသေးပါ။ finance_web_v1 တစောင်တည်းသို့သာ သိမ်းဆည်းပါမည်။'}
               </p>
+              {overlapCount > 0 && (
+                <div className="mt-1 text-amber-200/95 font-medium tabular-nums">
+                  {lang === 'en'
+                    ? `${overlapCount} overlapping record(s) changed on both sides`
+                    : `တူညီသော မှတ်တမ်း ${overlapCount} ခုကို နှစ်ဖက်လုံး ပြင်ဆင်ထားသည်`}
+                </div>
+              )}
             </div>
           </div>
+
+          {/* AI Conflict Decision Panel */}
+          {aiStatus === 'deciding' && (
+            <div className="rounded-2xl bg-cyan-400/10 border border-cyan-400/35 p-3 flex items-center gap-2.5">
+              <MSym name="sync" size={18} className="text-cyan-300 animate-spin shrink-0" />
+              <div className="min-w-0 text-xs">
+                <div className="font-semibold text-cyan-200">
+                  {lang === 'en' ? 'AI deciding…' : 'AI ဆုံးဖြတ်နေသည်…'}
+                </div>
+                <div className="text-[#9BB0C9] mt-0.5">
+                  {lang === 'en'
+                    ? 'Comparing compact summary only (no notes, PIN, or keys sent).'
+                    : 'အကျဉ်းချုပ်သာ စစ်ဆေးနေပါသည် (မှတ်ချက်၊ PIN၊ Key များ လုံးဝ မပို့ပါ)။'}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {aiStatus !== 'deciding' && aiDecision && (
+            <div className="rounded-2xl bg-[#0D1B31] border border-cyan-400/35 p-3 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-cyan-200">
+                  <MSym name={aiDecision.source === 'ai' ? 'auto_awesome' : 'shield'} size={16} className="text-cyan-300 shrink-0" />
+                  <span>
+                    {aiDecision.source === 'ai'
+                      ? lang === 'en' ? 'AI Recommendation' : 'AI အကြံပြုချက်'
+                      : lang === 'en' ? 'Safety Fallback Recommendation' : 'ဘေးကင်းရေး အကြံပြုချက် (Fallback)'}
+                  </span>
+                </div>
+                <span className="text-xs font-semibold px-2 py-0.5 rounded-lg bg-cyan-400/15 text-cyan-200 tabular-nums">
+                  {Math.round(aiDecision.confidence * 100)}%
+                </span>
+              </div>
+              <div className="text-xs font-semibold text-[#F1F5F9]">
+                {lang === 'en' ? 'Suggested:' : 'အကြံပြုရွေးချယ်မှု:'}{' '}
+                <span className="text-cyan-300">{aiDecisionTitle(recommendedChoice)}</span>
+              </div>
+              <p className="text-xs text-[#CBD5E1] leading-relaxed">
+                {lang === 'en' ? aiDecision.reason_en : aiDecision.reason_my}
+              </p>
+              {aiDecision.source === 'fallback' && aiDecision.errorNote && (
+                <div className="text-xs text-amber-300/90 break-words">
+                  ({lang === 'en' ? 'AI note' : 'AI မှတ်ချက်'}: {aiDecision.errorNote})
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Local vs Cloud quick comparison */}
           <div className="rounded-2xl bg-[#0B1426] border border-slate-400/15 p-3 space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold text-[#9BB0C9]">
+              <span className="text-xs font-semibold text-[#9BB0C9]">
                 {lang === 'en' ? 'Current comparison' : 'လက်ရှိ နှိုင်းယှဉ်ချက်'}
               </span>
               <button
                 type="button"
                 onClick={() => setShowWalletDetail((v) => !v)}
-                className="text-[11px] font-medium text-cyan-300 hover:underline whitespace-nowrap"
+                className="text-xs font-medium text-cyan-300 hover:underline whitespace-nowrap min-h-[32px] px-1"
               >
                 {showWalletDetail
                   ? lang === 'en' ? 'Hide wallets' : 'အိတ်များ ပိတ်မည်'
@@ -136,12 +212,19 @@ export const SyncConflictSheet: React.FC = () => {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {/* Local */}
               <div className="rounded-xl bg-[#101C32] border border-slate-400/12 p-2.5 min-w-0">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E8EFF8]">
-                  <MSym name="smartphone" size={15} className="text-cyan-300 shrink-0" />
-                  <span className="truncate">{lang === 'en' ? 'This device' : 'ဒီဖုန်း'}</span>
+                <div className="flex items-center justify-between gap-1.5 text-xs font-semibold text-[#E8EFF8]">
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <MSym name="smartphone" size={15} className="text-cyan-300 shrink-0" />
+                    <span className="truncate">{lang === 'en' ? 'This device' : 'ဒီဖုန်း'}</span>
+                  </span>
+                  {typeof pendingSyncConflict.localRev === 'number' && (
+                    <span className="text-xs text-[#9BB0C9] tabular-nums shrink-0">
+                      rev #{pendingSyncConflict.localRev}
+                    </span>
+                  )}
                 </div>
                 <div className="mt-1.5 flex items-baseline justify-between gap-2">
-                  <span className="text-[11px] text-[#9BB0C9] tabular-nums">
+                  <span className="text-xs text-[#9BB0C9] tabular-nums">
                     {local.txCount} {lang === 'en' ? 'txs' : 'စာရင်း'}
                   </span>
                   <span
@@ -154,7 +237,7 @@ export const SyncConflictSheet: React.FC = () => {
                     {formatMoney(local.totalBalance, lang)}
                   </span>
                 </div>
-                <div className="mt-1 text-[10px] text-[#6C82A0] truncate tabular-nums">
+                <div className="mt-1 text-xs text-[#8BA2BE] truncate tabular-nums">
                   {fmtTime(local.lastModified)}
                 </div>
                 {showWalletDetail && <WalletPreviewRow preview={local} lang={lang} />}
@@ -162,12 +245,19 @@ export const SyncConflictSheet: React.FC = () => {
 
               {/* Cloud */}
               <div className="rounded-xl bg-[#101C32] border border-slate-400/12 p-2.5 min-w-0">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E8EFF8]">
-                  <MSym name="cloud_sync" size={15} className="text-cyan-300 shrink-0" />
-                  <span className="truncate">Cloud (finance_web_v1)</span>
+                <div className="flex items-center justify-between gap-1.5 text-xs font-semibold text-[#E8EFF8]">
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <MSym name="cloud_sync" size={15} className="text-cyan-300 shrink-0" />
+                    <span className="truncate">Cloud</span>
+                  </span>
+                  {typeof pendingSyncConflict.remoteRev === 'number' && (
+                    <span className="text-xs text-[#9BB0C9] tabular-nums shrink-0">
+                      rev #{pendingSyncConflict.remoteRev}
+                    </span>
+                  )}
                 </div>
                 <div className="mt-1.5 flex items-baseline justify-between gap-2">
-                  <span className="text-[11px] text-[#9BB0C9] tabular-nums">
+                  <span className="text-xs text-[#9BB0C9] tabular-nums">
                     {cloud.txCount} {lang === 'en' ? 'txs' : 'စာရင်း'}
                   </span>
                   <span
@@ -180,7 +270,7 @@ export const SyncConflictSheet: React.FC = () => {
                     {formatMoney(cloud.totalBalance, lang)}
                   </span>
                 </div>
-                <div className="mt-1 text-[10px] text-[#6C82A0] truncate tabular-nums">
+                <div className="mt-1 text-xs text-[#8BA2BE] truncate tabular-nums">
                   {fmtTime(cloud.lastModified)}
                 </div>
                 {showWalletDetail && <WalletPreviewRow preview={cloud} lang={lang} />}
@@ -190,12 +280,16 @@ export const SyncConflictSheet: React.FC = () => {
 
           {/* 3 Explicit User Choices */}
           <div className="space-y-2.5">
-            {/* Option 1: Merge (Safe default highlighted, still requires tap) */}
+            {/* Option 1: Merge */}
             <button
               type="button"
-              disabled={syncConflictBusy}
+              disabled={syncConflictBusy || aiStatus === 'deciding'}
               onClick={() => void handleChoose('merge')}
-              className="w-full text-left rounded-2xl bg-cyan-400/10 border-2 border-cyan-400/55 hover:bg-cyan-400/15 active:scale-[0.99] transition-all p-3.5 disabled:opacity-50"
+              className={`w-full text-left rounded-2xl transition-all p-3.5 min-h-[44px] disabled:opacity-50 active:scale-[0.99] ${
+                recommendedChoice === 'merge'
+                  ? 'bg-cyan-400/12 border-2 border-cyan-400/65 hover:bg-cyan-400/18'
+                  : 'bg-[#16243D]/80 border border-slate-400/20 hover:border-cyan-400/45'
+              }`}
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
@@ -207,14 +301,16 @@ export const SyncConflictSheet: React.FC = () => {
                       <span className="text-sm font-bold text-[#F1F5F9]">
                         {lang === 'en' ? 'Merge' : 'ပေါင်းမည် (Merge)'}
                       </span>
-                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-cyan-400/20 text-cyan-200 whitespace-nowrap">
-                        {lang === 'en' ? 'Recommended' : 'အကြံပြုချက်'}
-                      </span>
+                      {recommendedChoice === 'merge' && (
+                        <span className="text-xs font-semibold px-2 py-0.5 rounded-lg bg-cyan-400/20 text-cyan-200 whitespace-nowrap">
+                          {lang === 'en' ? 'Recommended' : 'အကြံပြုချက်'}
+                        </span>
+                      )}
                     </div>
-                    <div className="text-[11px] text-[#9BB0C9] mt-0.5 leading-snug">
+                    <div className="text-xs text-[#9BB0C9] mt-0.5 leading-snug">
                       {lang === 'en'
-                        ? 'Combine both sides and skip duplicate IDs.'
-                        : 'နှစ်ခုလုံးကို ပေါင်းစပ်ပြီး ID ထပ်တူများကို ကျော်သွားမည်။'}
+                        ? 'Combine both sides and keep tombstones for deletes.'
+                        : 'နှစ်ခုလုံးကို ပေါင်းစပ်ပြီး ဖျက်ထားသည်များ ပြန်မပေါ်အောင် ထိန်းသိမ်းမည်။'}
                     </div>
                   </div>
                 </div>
@@ -223,7 +319,7 @@ export const SyncConflictSheet: React.FC = () => {
                 )}
               </div>
 
-              <div className="mt-2.5 pt-2 border-t border-cyan-400/20 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] tabular-nums">
+              <div className="mt-2.5 pt-2 border-t border-cyan-400/20 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs tabular-nums">
                 <span className="text-[#CBD5E1]">
                   {lang === 'en' ? 'Est. result:' : 'ခန့်မှန်းရလဒ်:'}{' '}
                   <strong className="text-[#F1F5F9]">
@@ -250,27 +346,38 @@ export const SyncConflictSheet: React.FC = () => {
               {showWalletDetail && <WalletPreviewRow preview={merged} lang={lang} />}
             </button>
 
-            {/* Option 2: Use cloud (destructive to local — asks confirmation) */}
+            {/* Option 2: Use cloud */}
             <button
               type="button"
-              disabled={syncConflictBusy}
+              disabled={syncConflictBusy || aiStatus === 'deciding'}
               onClick={() => void handleChoose('cloud')}
-              className="w-full text-left rounded-2xl bg-[#16243D]/80 border border-slate-400/20 hover:border-amber-400/45 active:scale-[0.99] transition-all p-3.5 disabled:opacity-50"
+              className={`w-full text-left rounded-2xl transition-all p-3.5 min-h-[44px] disabled:opacity-50 active:scale-[0.99] ${
+                recommendedChoice === 'cloud'
+                  ? 'bg-amber-500/14 border-2 border-amber-400/70'
+                  : 'bg-[#16243D]/80 border border-slate-400/20 hover:border-amber-400/45'
+              }`}
             >
               <div className="flex items-start gap-2.5">
                 <div className="h-9 w-9 rounded-xl bg-amber-500/15 text-amber-300 flex items-center justify-center shrink-0">
                   <MSym name="download" size={20} />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="text-sm font-semibold text-[#E8EFF8]">
-                    {lang === 'en' ? 'Use cloud' : 'Cloud ကယူမည် (Use cloud)'}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-sm font-semibold text-[#E8EFF8]">
+                      {lang === 'en' ? 'Use cloud' : 'Cloud ကယူမည် (Use cloud)'}
+                    </span>
+                    {recommendedChoice === 'cloud' && (
+                      <span className="text-xs font-semibold px-2 py-0.5 rounded-lg bg-amber-400/20 text-amber-200 whitespace-nowrap">
+                        {lang === 'en' ? 'Recommended' : 'အကြံပြုချက်'}
+                      </span>
+                    )}
                   </div>
-                  <div className="text-[11px] text-[#9BB0C9] mt-0.5 leading-snug">
+                  <div className="text-xs text-[#9BB0C9] mt-0.5 leading-snug">
                     {lang === 'en'
-                      ? 'Replace this device with the cloud copy.'
-                      : 'ဒီဖုန်းက စာရင်းများကို Cloud ဒေတာဖြင့် အစားထိုးမည်။'}
+                      ? 'Replace this device with the cloud copy (local backup saved for Undo).'
+                      : 'ဒီဖုန်းဒေတာကို Cloud ဖြင့် အစားထိုးမည် (Undo ပြန်ယူရန် Backup သိမ်းပေးမည်)။'}
                   </div>
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] tabular-nums">
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-xs tabular-nums">
                     <span className="text-[#CBD5E1]">
                       {cloud.txCount} {lang === 'en' ? 'txs' : 'စာရင်း'} · {fmtTime(cloud.lastModified)}
                     </span>
@@ -288,27 +395,38 @@ export const SyncConflictSheet: React.FC = () => {
               </div>
             </button>
 
-            {/* Option 3: Keep this device (destructive to cloud — asks confirmation) */}
+            {/* Option 3: Keep this device */}
             <button
               type="button"
-              disabled={syncConflictBusy}
+              disabled={syncConflictBusy || aiStatus === 'deciding'}
               onClick={() => void handleChoose('local')}
-              className="w-full text-left rounded-2xl bg-[#16243D]/80 border border-slate-400/20 hover:border-rose-400/45 active:scale-[0.99] transition-all p-3.5 disabled:opacity-50"
+              className={`w-full text-left rounded-2xl transition-all p-3.5 min-h-[44px] disabled:opacity-50 active:scale-[0.99] ${
+                recommendedChoice === 'local'
+                  ? 'bg-rose-500/14 border-2 border-rose-400/70'
+                  : 'bg-[#16243D]/80 border border-slate-400/20 hover:border-rose-400/45'
+              }`}
             >
               <div className="flex items-start gap-2.5">
                 <div className="h-9 w-9 rounded-xl bg-rose-500/15 text-rose-300 flex items-center justify-center shrink-0">
                   <MSym name="upload" size={20} />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="text-sm font-semibold text-[#E8EFF8]">
-                    {lang === 'en' ? 'Keep this device' : 'ဒီဖုန်းကဟာ ထားမည်'}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-sm font-semibold text-[#E8EFF8]">
+                      {lang === 'en' ? 'Keep this device' : 'ဒီဖုန်းကဟာ ထားမည်'}
+                    </span>
+                    {recommendedChoice === 'local' && (
+                      <span className="text-xs font-semibold px-2 py-0.5 rounded-lg bg-rose-400/20 text-rose-200 whitespace-nowrap">
+                        {lang === 'en' ? 'Recommended' : 'အကြံပြုချက်'}
+                      </span>
+                    )}
                   </div>
-                  <div className="text-[11px] text-[#9BB0C9] mt-0.5 leading-snug">
+                  <div className="text-xs text-[#9BB0C9] mt-0.5 leading-snug">
                     {lang === 'en'
-                      ? 'Push local data and overwrite the single cloud record.'
-                      : 'ဒီဖုန်းက ဒေတာဖြင့် Cloud finance_web_v1 ကို အစားထိုးမည်။'}
+                      ? 'Overwrite cloud finance_web_v1 with this device (backup saved for Undo).'
+                      : 'Cloud finance_web_v1 ကို ဒီဖုန်းဒေတာဖြင့် အစားထိုးမည် (Undo Backup သိမ်းပေးမည်)။'}
                   </div>
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] tabular-nums">
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-xs tabular-nums">
                     <span className="text-[#CBD5E1]">
                       {local.txCount} {lang === 'en' ? 'txs' : 'စာရင်း'} · {fmtTime(local.lastModified)}
                     </span>
@@ -339,7 +457,7 @@ export const SyncConflictSheet: React.FC = () => {
         </div>
       </BottomSheet>
 
-      {/* One confirmation warning for destructive choices */}
+      {/* Confirmation warning for destructive choices */}
       <ConfirmDialog
         open={confirmChoice !== null}
         title={
@@ -350,11 +468,11 @@ export const SyncConflictSheet: React.FC = () => {
         message={
           confirmChoice === 'cloud'
             ? lang === 'en'
-              ? `This will replace ${local.txCount} local transaction(s) (${formatMoney(local.totalBalance, lang)}) with the cloud copy (${cloud.txCount} txs, ${formatMoney(cloud.totalBalance, lang)}). This cannot be undone automatically.`
-              : `ဒီဖုန်းရှိ စာရင်း ${local.txCount} ခု (${formatMoney(local.totalBalance, lang)}) ကို Cloud ဒေတာ (${cloud.txCount} ခု၊ ${formatMoney(cloud.totalBalance, lang)}) ဖြင့် အစားထိုးပါမည်။`
+              ? `This replaces ${local.txCount} local transaction(s) (${formatMoney(local.totalBalance, lang)}) with the cloud copy (${cloud.txCount} txs, ${formatMoney(cloud.totalBalance, lang)}). A backup snapshot is saved in Change History for 1-tap Undo.`
+              : `ဒီဖုန်းရှိ စာရင်း ${local.txCount} ခု (${formatMoney(local.totalBalance, lang)}) ကို Cloud ဒေတာ (${cloud.txCount} ခု၊ ${formatMoney(cloud.totalBalance, lang)}) ဖြင့် အစားထိုးပါမည်။ Undo ပြန်ယူရန် Backup တစ်ခုကို ပြောင်းလဲမှုမှတ်တမ်းတွင် သိမ်းပေးပါမည်။`
             : lang === 'en'
-            ? `This will overwrite the single cloud finance_web_v1 copy (${cloud.txCount} txs, ${formatMoney(cloud.totalBalance, lang)}) with this device's data (${local.txCount} txs, ${formatMoney(local.totalBalance, lang)}).`
-            : `Cloud ရှိ finance_web_v1 တစောင်တည်း (${cloud.txCount} ခု၊ ${formatMoney(cloud.totalBalance, lang)}) ကို ဒီဖုန်းရှိ ဒေတာ (${local.txCount} ခု၊ ${formatMoney(local.totalBalance, lang)}) ဖြင့် အစားထိုးပါမည်။`
+            ? `This overwrites the single cloud finance_web_v1 copy (${cloud.txCount} txs, ${formatMoney(cloud.totalBalance, lang)}) with this device (${local.txCount} txs, ${formatMoney(local.totalBalance, lang)}). A backup snapshot is saved in Change History for 1-tap Undo.`
+            : `Cloud ရှိ finance_web_v1 တစောင်တည်း (${cloud.txCount} ခု၊ ${formatMoney(cloud.totalBalance, lang)}) ကို ဒီဖုန်းရှိ ဒေတာ (${local.txCount} ခု၊ ${formatMoney(local.totalBalance, lang)}) ဖြင့် အစားထိုးပါမည်။ Undo ပြန်ယူရန် Backup တစ်ခုကို ပြောင်းလဲမှုမှတ်တမ်းတွင် သိမ်းပေးပါမည်။`
         }
         confirmLabel={
           confirmChoice === 'cloud'

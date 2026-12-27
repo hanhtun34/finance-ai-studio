@@ -28,7 +28,7 @@ export const PeriodSwitcher: React.FC<{ compact?: boolean }> = ({ compact = fals
           {currentPeriod.label}
         </div>
         {data.settings.useSalaryPeriod && (
-          <div className="text-[10px] text-cyan-300/90 truncate">
+          <div className="text-xs text-cyan-300/95 truncate">
             {lang === 'en' ? `Salary day ${data.settings.salaryDay} period` : `လစာရက် ${data.settings.salaryDay} ရက် ကာလ`}
           </div>
         )}
@@ -129,8 +129,8 @@ export const TransactionRow: React.FC<{
               {metaParts.join(' · ')}
             </div>
             {sourceBadge && (
-              <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-cyan-200 bg-cyan-400/12 border border-cyan-400/25 rounded-md px-1.5 py-0.5 max-w-full truncate">
-                <MSym name={tx.source === 'ai_scan' ? 'document_scanner' : tx.source === 'reconcile' ? 'tune' : 'payments'} size={11} />
+              <div className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-cyan-200 bg-cyan-400/12 border border-cyan-400/25 rounded-md px-1.5 py-0.5 max-w-full truncate">
+                <MSym name={tx.source === 'ai_scan' ? 'document_scanner' : tx.source === 'reconcile' ? 'tune' : 'payments'} size={12} />
                 <span className="truncate">{sourceBadge}</span>
               </div>
             )}
@@ -142,7 +142,7 @@ export const TransactionRow: React.FC<{
             const prefix = absAmt === 0 ? '' : tx.type === 'income' ? '+' : tx.type === 'expense' ? '-' : '';
             return `${prefix}${formatKs(absAmt).replace(' ကျပ်', '')}`;
           })()}
-          <span className="text-[11px] font-normal text-[#9BB0C9] ml-1">{currency}</span>
+          <span className="text-xs font-normal text-[#B4C6DC] ml-1">{currency}</span>
         </div>
       </button>
       {!selectable && onDuplicate && (

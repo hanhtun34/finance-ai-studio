@@ -546,7 +546,7 @@ export const CalendarView: React.FC<{
 
         <div className="grid grid-cols-7 gap-1 mb-1">
           {weekdays.map((wd) => (
-            <div key={wd} className="text-center text-[11px] font-medium text-[#CBD5E1] py-1">
+            <div key={wd} className="text-center text-xs font-medium text-[#CBD5E1] py-1">
               {wd}
             </div>
           ))}
@@ -577,7 +577,7 @@ export const CalendarView: React.FC<{
                 }`}
               >
                 <span
-                  className={`text-[11px] font-semibold tabular-nums leading-tight ${
+                  className={`text-xs font-semibold tabular-nums leading-tight ${
                     isSelected ? 'text-cyan-200' : isToday ? 'text-[#F1F5F9]' : 'text-[#CBD5E1]'
                   }`}
                 >
@@ -585,22 +585,22 @@ export const CalendarView: React.FC<{
                 </span>
                 <div className="mt-0.5 w-full space-y-0.5 text-center leading-none">
                   {totals && Math.round(totals.inc) > 0 ? (
-                    <div className="text-[10px] sm:text-[11px] text-emerald-400 tabular-nums truncate leading-tight">
+                    <div className="text-xs text-emerald-400 tabular-nums truncate leading-tight">
                       +{formatCompactKs(totals.inc)}
                     </div>
                   ) : null}
                   {totals && Math.round(totals.exp) > 0 ? (
-                    <div className="text-[10px] sm:text-[11px] text-rose-400 tabular-nums truncate leading-tight">
+                    <div className="text-xs text-rose-400 tabular-nums truncate leading-tight">
                       -{formatCompactKs(totals.exp)}
                     </div>
                   ) : null}
                   {hasDueDebt && (
-                    <div className={`text-[10px] font-semibold leading-none truncate ${isDueOverdue ? 'text-rose-300' : 'text-amber-300'}`}>
+                    <div className={`text-xs font-semibold leading-none truncate ${isDueOverdue ? 'text-rose-300' : 'text-amber-300'}`}>
                       {lang === 'en' ? 'Due' : 'အကြွေး'}
                     </div>
                   )}
                   {hasHidden && (
-                    <div className="text-[10px] text-cyan-300 font-semibold leading-none">
+                    <div className="text-xs text-cyan-300 font-semibold leading-none">
                       {lang === 'en' ? 'Note' : 'မှတ်စု'}
                     </div>
                   )}
@@ -618,7 +618,7 @@ export const CalendarView: React.FC<{
             <h2 className="text-sm font-semibold text-[#E8EFF8] truncate">
               {lang === 'en' ? selectedDate : formatBurmeseDate(selectedDate)}
             </h2>
-            <p className="text-[11px] text-[#9BB0C9] tabular-nums">
+            <p className="text-xs text-[#B4C6DC] tabular-nums">
               {lang === 'en' ? `${selectedDayTx.length} transactions` : `မှတ်တမ်း ${selectedDayTx.length} ခု`}
             </p>
           </div>
@@ -652,7 +652,7 @@ export const CalendarView: React.FC<{
               <MSym name="verified_user" size={19} className="text-cyan-300 shrink-0" />
               <div className="min-w-0">
                 <h3 className="text-sm font-semibold text-[#E8EFF8] truncate">{getText(lang, 'hiddenNotes')}</h3>
-                <p className="text-[11px] text-cyan-200/80">
+                <p className="text-xs text-cyan-200/85">
                   {lang === 'en'
                     ? `Auto re-locks in ${hiddenNotesLockCountdown}s`
                     : `${hiddenNotesLockCountdown} စက္ကန့်အကြာ အလိုအလျောက် ပြန်ပိတ်မည်`}
@@ -720,7 +720,7 @@ export const CalendarView: React.FC<{
                               </button>
                               <div className="min-w-0 flex-1">
                                 <div className="text-xs text-[#E8EFF8] truncate">{att.name}</div>
-                                <div className="text-[10px] text-[#9BB0C9] tabular-nums">{formatFileSize(att.size)}</div>
+                                <div className="text-xs text-[#B4C6DC] tabular-nums">{formatFileSize(att.size)}</div>
                               </div>
                               <button
                                 type="button"
@@ -738,7 +738,7 @@ export const CalendarView: React.FC<{
                                   <MSym name="mic" size={14} className="text-cyan-300 shrink-0" />
                                   <span className="truncate">{att.name}</span>
                                 </span>
-                                <span className="text-[10px] text-[#9BB0C9] tabular-nums shrink-0">{formatFileSize(att.size)}</span>
+                                <span className="text-xs text-[#B4C6DC] tabular-nums shrink-0">{formatFileSize(att.size)}</span>
                               </div>
                               <audio controls src={att.dataUrl} className="w-full h-8" />
                             </div>
@@ -748,7 +748,7 @@ export const CalendarView: React.FC<{
                                 <MSym name="description" size={18} className="text-cyan-300 shrink-0" />
                                 <div className="min-w-0">
                                   <div className="text-xs text-[#E8EFF8] truncate">{att.name}</div>
-                                  <div className="text-[10px] text-[#9BB0C9] tabular-nums">{formatFileSize(att.size)}</div>
+                                  <div className="text-xs text-[#B4C6DC] tabular-nums">{formatFileSize(att.size)}</div>
                                 </div>
                               </div>
                               <button
@@ -799,7 +799,7 @@ export const CalendarView: React.FC<{
 
             {/* Private attachment inputs (only mounted while secretly unlocked) */}
             <div className="space-y-2">
-              <div className="text-[11px] font-semibold text-[#9BB0C9]">
+              <div className="text-xs font-semibold text-[#B4C6DC]">
                 {lang === 'en' ? 'Attachments (stored locally only)' : 'ပူးတွဲဖိုင်များ (စက်တွင်း၌သာ သိမ်းဆည်း)'}
               </div>
               <input ref={photoInputRef} type="file" accept="image/*" className="hidden" onChange={handlePhotoAttach} />
@@ -858,7 +858,7 @@ export const CalendarView: React.FC<{
                       )}
                       <div className="min-w-0 flex-1">
                         <div className="text-xs text-[#E8EFF8] truncate">{att.name}</div>
-                        <div className="text-[10px] text-[#9BB0C9] tabular-nums">{formatFileSize(att.size)}</div>
+                        <div className="text-xs text-[#B4C6DC] tabular-nums">{formatFileSize(att.size)}</div>
                         {att.kind === 'audio' && <audio controls src={att.dataUrl} className="w-full h-7 mt-1" />}
                       </div>
                       <button

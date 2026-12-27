@@ -135,14 +135,33 @@ export const SettingsView: React.FC<{
     syncStatus === 'syncing'
       ? lang === 'en' ? 'Syncing...' : 'Sync လုပ်နေသည်...'
       : syncStatus === 'conflict'
-      ? lang === 'en' ? 'conflict - choose' : 'ပဋိပက္ခ - ရွေးချယ်ပါ'
+      ? lang === 'en' ? 'Conflict' : 'ပဋိပက္ခ'
+      : syncStatus === 'live'
+      ? getText(lang, 'syncLive')
+      : syncStatus === 'polling'
+      ? getText(lang, 'syncPolling')
       : syncStatus === 'synced'
       ? lang === 'en' ? 'Synced' : 'ချိတ်ဆက်ပြီး'
       : syncStatus === 'offline' || !isOnline
       ? getText(lang, 'offline')
       : syncStatus === 'error'
-      ? lang === 'en' ? 'Sync error' : 'Sync မအောင်မြင်ပါ'
+      ? lang === 'en' ? 'Error' : 'အမှား'
       : lang === 'en' ? 'Ready' : 'အသင့်ရှိသည်';
+
+  const syncBadgeTone =
+    syncStatus === 'live'
+      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/30'
+      : syncStatus === 'polling'
+      ? 'bg-cyan-400/15 text-cyan-200 border-cyan-400/30'
+      : syncStatus === 'synced'
+      ? 'bg-emerald-500/12 text-emerald-300 border-emerald-400/25'
+      : syncStatus === 'syncing'
+      ? 'bg-cyan-400/15 text-cyan-200 border-cyan-400/30'
+      : syncStatus === 'conflict'
+      ? 'bg-amber-500/15 text-amber-200 border-amber-400/35'
+      : syncStatus === 'error'
+      ? 'bg-rose-500/15 text-rose-200 border-rose-400/35'
+      : 'bg-slate-400/12 text-[#CBD5E1] border-slate-400/20';
 
   const syncErrorReasonLabel = (() => {
     switch (syncDiagnostics.lastErrorReason) {
@@ -158,12 +177,16 @@ export const SettingsView: React.FC<{
         return getText(lang, 'syncErrConflict');
       case 'oversight':
         return getText(lang, 'syncErrOversight');
+      case 'config':
+        return getText(lang, 'syncConfigMissing');
       case 'unknown':
         return getText(lang, 'syncErrUnknown');
       default:
         return null;
     }
   })();
+
+  const pendingConflictCount = (pendingSyncConflict ? 1 : 0) + syncConflicts.length;
 
   const oversightBadge =
     data.settings.oversightMode === 'enforce'
@@ -270,9 +293,9 @@ export const SettingsView: React.FC<{
               <div className="text-base font-bold text-[#F1F5F9] leading-snug break-words">{profileName}</div>
               <div className="text-xs text-cyan-300/90 mt-1 flex flex-wrap items-center gap-1.5">
                 <span>{getText(lang, 'profileTitle')}</span>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-cyan-400/15 border border-cyan-400/30 text-[11px] font-semibold text-cyan-200 whitespace-nowrap">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-cyan-400/15 border border-cyan-400/30 text-xs font-semibold text-cyan-200 whitespace-nowrap">
                   <MSym name="auto_awesome" size={12} />
-                  {lang === 'en' ? 'Change Avatar' : 'Avatar ပြောင်းရန်'}
+                  {lang === 'en' ? 'Change Photo' : 'ပရိုဖိုင်ပုံ ပြောင်းရန်'}
                 </span>
               </div>
             </div>
@@ -405,14 +428,34 @@ export const SettingsView: React.FC<{
                     ? 'Local only (Optional sign in)'
                     : 'Local သိမ်းဆည်းမှု (အကောင့်မဝင်ရသေး)'}
                 </div>
-                <div className="text-xs text-[#9BB0C9] break-words">
-                  {syncStatusLabel} · {getText(lang, 'syncPending')} {data.syncQueue.length}
+                <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                  <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-xs font-semibold ${syncBadgeTone}`}>
+                    <span className={`h-1.5 w-1.5 rounded-full ${syncStatus === 'live' ? 'bg-emerald-400 animate-pulse' : syncStatus === 'polling' || syncStatus === 'syncing' ? 'bg-cyan-300' : syncStatus === 'conflict' ? 'bg-amber-400' : syncStatus === 'error' ? 'bg-rose-400' : 'bg-slate-400'}`} />
+                    {syncStatusLabel}
+                  </span>
+                  <span className="text-xs text-[#9BB0C9] tabular-nums">
+                    {getText(lang, 'syncPending')} {data.syncQueue.length}
+                  </span>
+                  {pendingConflictCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={openSyncConflictSheet}
+                      className="text-xs font-semibold px-2 py-0.5 rounded-lg bg-amber-500/15 text-amber-200 border border-amber-400/30 hover:bg-amber-500/25 tabular-nums"
+                    >
+                      {getText(lang, 'syncConflictCount')}: {pendingConflictCount}
+                    </button>
+                  )}
                 </div>
-                <div className="text-[11px] font-mono text-cyan-300/90 mt-0.5 break-words">
-                  ai_studio_sync · finance_web_v1 · {lang === 'en' ? 'Single copy (1)' : 'တစောင်တည်း (1 copy)'}
+                <div className="text-xs font-mono text-cyan-300/90 mt-1 break-words">
+                  ai_studio_sync · finance_web_v1
+                  {typeof syncDiagnostics.lastRevision === 'number' && syncDiagnostics.lastRevision > 0
+                    ? ` · rev #${syncDiagnostics.lastRevision}`
+                    : ''}
+                  {' · '}
+                  {lang === 'en' ? '1 copy' : 'တစောင်တည်း'}
                 </div>
                 {data.settings.lastSyncedAt && (
-                  <div className="text-[11px] text-[#6C82A0] mt-0.5 tabular-nums">
+                  <div className="text-xs text-[#9BB0C9] mt-0.5 tabular-nums">
                     {getText(lang, 'syncLast')}:{' '}
                     {lang === 'en' ? new Date(data.settings.lastSyncedAt).toLocaleString() : formatBurmeseDateTime(data.settings.lastSyncedAt)}
                   </div>
@@ -421,8 +464,49 @@ export const SettingsView: React.FC<{
             </div>
           </div>
 
+          {/* Missing Supabase env warning */}
+          {syncDiagnostics.configMissing && (
+            <div className="rounded-2xl bg-rose-500/12 border border-rose-400/35 p-3 flex items-start gap-2 text-xs text-rose-100">
+              <MSym name="error" size={16} className="text-rose-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="font-bold text-rose-200">{getText(lang, 'syncConfigMissing')}</div>
+                <div className="mt-0.5 break-words">
+                  {syncDiagnostics.configMissingDetail ||
+                    (lang === 'en'
+                      ? 'Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to enable cloud sync.'
+                      : 'Cloud Sync အသုံးပြုရန် VITE_SUPABASE_URL နှင့် VITE_SUPABASE_ANON_KEY ထည့်သွင်းပေးပါ။')}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Online devices presence strip */}
+          {authSession && syncDiagnostics.onlineDevices && syncDiagnostics.onlineDevices.length > 0 && (
+            <div className="rounded-xl bg-[#0B1426] border border-emerald-400/15 px-3 py-2 text-xs space-y-1">
+              <div className="flex items-center justify-between gap-2 text-[#B4C6DC]">
+                <span className="flex items-center gap-1.5 font-medium">
+                  <MSym name="devices" size={15} className="text-emerald-300" />
+                  {getText(lang, 'syncOnlineDevices')}
+                </span>
+                <span className="font-semibold text-emerald-300 tabular-nums">
+                  {syncDiagnostics.onlineDevices.length}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {syncDiagnostics.onlineDevices.map((d) => (
+                  <span
+                    key={d.deviceId}
+                    className="px-2 py-0.5 rounded-lg bg-[#101C32] border border-slate-400/15 text-[#CBD5E1] text-xs"
+                  >
+                    {d.deviceName || d.deviceId.slice(0, 8)}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Single-copy record counts */}
-          <div className="rounded-xl bg-[#0B1426] border border-slate-400/10 px-3 py-2 text-[11px] text-[#9BB0C9] flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
+          <div className="rounded-xl bg-[#0B1426] border border-slate-400/10 px-3 py-2 text-xs text-[#B4C6DC] flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
             <span>{lang === 'en' ? 'Wallets' : 'အိတ်'}: <strong className="text-[#E8EFF8]">{data.wallets.length}</strong></span>
             <span>{lang === 'en' ? 'Txs' : 'စာရင်း'}: <strong className="text-[#E8EFF8]">{data.transactions.length}</strong></span>
             <span>{lang === 'en' ? 'Debts' : 'အကြွေး'}: <strong className="text-[#E8EFF8]">{data.debts.length}</strong></span>
@@ -432,25 +516,25 @@ export const SettingsView: React.FC<{
           </div>
 
           {/* Clear Sync Status Grid */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
             <div className="rounded-xl bg-[#0B1426] border border-slate-400/10 px-2.5 py-2 min-w-0">
-              <div className="text-[#6C82A0] truncate">{getText(lang, 'syncPulled')}</div>
+              <div className="text-[#8BA2BE] truncate">{getText(lang, 'syncPulled')}</div>
               <div className="text-sm font-bold text-[#E8EFF8] tabular-nums mt-0.5">
                 {syncDiagnostics.lastPulledCount}
               </div>
             </div>
             <div className="rounded-xl bg-[#0B1426] border border-slate-400/10 px-2.5 py-2 min-w-0">
-              <div className="text-[#6C82A0] truncate">{getText(lang, 'syncPushed')}</div>
+              <div className="text-[#8BA2BE] truncate">{getText(lang, 'syncPushed')}</div>
               <div className="text-sm font-bold text-[#E8EFF8] tabular-nums mt-0.5">
                 {syncDiagnostics.lastPushedCount}
               </div>
             </div>
             <div className="rounded-xl bg-[#0B1426] border border-slate-400/10 px-2.5 py-2 min-w-0 col-span-2 sm:col-span-1">
-              <div className="text-[#6C82A0] truncate">{getText(lang, 'syncPending')}</div>
+              <div className="text-[#8BA2BE] truncate">{getText(lang, 'syncPending')}</div>
               <div className="text-sm font-bold text-cyan-300 tabular-nums mt-0.5">
                 {data.syncQueue.length}
                 {syncDiagnostics.lastDemoStrippedCount > 0 && (
-                  <span className="text-[10px] font-medium text-amber-300 ml-1.5">
+                  <span className="text-xs font-medium text-amber-300 ml-1.5">
                     ({getText(lang, 'syncDemoStripped')}: {syncDiagnostics.lastDemoStrippedCount})
                   </span>
                 )}
@@ -458,11 +542,29 @@ export const SettingsView: React.FC<{
             </div>
           </div>
 
+          {/* Last AI conflict decision summary */}
+          {syncDiagnostics.lastAiDecision && (
+            <div className="rounded-xl bg-[#0B1426] border border-cyan-400/18 px-3 py-2 text-xs space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-cyan-200 flex items-center gap-1.5">
+                  <MSym name={syncDiagnostics.lastAiDecision.source === 'ai' ? 'auto_awesome' : 'shield'} size={14} className="text-cyan-300" />
+                  {lang === 'en' ? 'Last AI decision' : 'နောက်ဆုံး AI ဆုံးဖြတ်ချက်'}
+                </span>
+                <span className="text-[#CBD5E1] tabular-nums">
+                  {syncDiagnostics.lastAiDecision.decision} · {Math.round(syncDiagnostics.lastAiDecision.confidence * 100)}% ({syncDiagnostics.lastAiDecision.source})
+                </span>
+              </div>
+              <div className="text-[#9BB0C9] leading-snug break-words">
+                {lang === 'en' ? syncDiagnostics.lastAiDecision.reason_en : syncDiagnostics.lastAiDecision.reason_my}
+              </div>
+            </div>
+          )}
+
           {/* Sync Envelope / Parse Log */}
           {(syncDiagnostics.lastEnvelopeVariant || syncDiagnostics.parseWarnings.length > 0) && (
-            <div className="rounded-xl bg-[#0B1426] border border-slate-400/10 px-3 py-2 text-[11px] space-y-1">
+            <div className="rounded-xl bg-[#0B1426] border border-slate-400/10 px-3 py-2 text-xs space-y-1">
               {syncDiagnostics.lastEnvelopeVariant && (
-                <div className="text-[#9BB0C9] flex items-center justify-between gap-2">
+                <div className="text-[#B4C6DC] flex items-center justify-between gap-2">
                   <span>{getText(lang, 'syncFormat')}</span>
                   <span className="font-mono text-cyan-300/90 truncate">{syncDiagnostics.lastEnvelopeVariant}</span>
                 </div>
@@ -470,10 +572,10 @@ export const SettingsView: React.FC<{
               {syncDiagnostics.parseWarnings.length > 0 && (
                 <div className="pt-1 border-t border-slate-400/10 space-y-0.5">
                   <div className="text-amber-300 font-semibold flex items-center gap-1">
-                    <MSym name="warning" size={13} />
+                    <MSym name="warning" size={14} />
                     {getText(lang, 'syncParseLog')} ({syncDiagnostics.parseWarnings.length})
                   </div>
-                  <div className="max-h-24 overflow-y-auto text-[10px] text-amber-200/85 space-y-0.5 break-words">
+                  <div className="max-h-24 overflow-y-auto text-xs text-amber-200/90 space-y-0.5 break-words">
                     {syncDiagnostics.parseWarnings.map((w, idx) => (
                       <div key={idx}>• {w}</div>
                     ))}
@@ -495,7 +597,7 @@ export const SettingsView: React.FC<{
                   <div className="text-xs font-bold text-amber-200">
                     {lang === 'en' ? 'Sync paused — conflict - choose' : 'Sync ရပ်ဆိုင်းထားသည် — ရွေးချယ်ရန် လိုအပ်'}
                   </div>
-                  <p className="text-[11px] text-amber-100/85 leading-relaxed mt-0.5 break-words">
+                  <p className="text-xs text-amber-100/90 leading-relaxed mt-0.5 break-words">
                     {lang === 'en'
                       ? `Local (${pendingSyncConflict.local.txCount} txs) and cloud (${pendingSyncConflict.cloud.txCount} txs) differ. Choose Merge, Use cloud, or Keep this device.`
                       : `ဒီဖုန်း (${pendingSyncConflict.local.txCount} စာရင်း) နှင့် Cloud (${pendingSyncConflict.cloud.txCount} စာရင်း) ကွဲလွဲနေပါသည်။`}
@@ -722,7 +824,7 @@ export const SettingsView: React.FC<{
               <MSym name="delete_sweep" size={18} className="shrink-0" />
               <span className="truncate">{getText(lang, 'deleteDemoData')}</span>
               {demoItemCount > 0 && (
-                <span className="tabular-nums text-[11px] opacity-85 shrink-0">({demoItemCount})</span>
+                <span className="tabular-nums text-xs opacity-90 shrink-0">({demoItemCount})</span>
               )}
             </button>
             <button
@@ -734,7 +836,7 @@ export const SettingsView: React.FC<{
               <MSym name={demoItemCount > 0 ? 'check_circle' : 'playlist_add'} size={18} className="shrink-0" />
               <span className="truncate">
                 {demoItemCount > 0
-                  ? lang === 'en' ? 'Demo already loaded' : 'Demo ထည့်သွင်းပြီးသား'
+                  ? lang === 'en' ? 'Demo already loaded' : 'နမူနာဒေတာ ထည့်သွင်းပြီးသား'
                   : getText(lang, 'loadDemoData')}
               </span>
             </button>
@@ -825,13 +927,13 @@ export const SettingsView: React.FC<{
         <form onSubmit={handlePinSubmit} className="space-y-3.5">
           {(pinSheet === 'change' || pinSheet === 'disable') && (
             <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
-              <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Current PIN' : 'လက်ရှိ PIN'}</label>
+              <label className="text-xs text-[#B4C6DC]">{lang === 'en' ? 'Current PIN' : 'လက်ရှိ PIN'}</label>
               <input type="password" inputMode="numeric" maxLength={6} value={currentPin} onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, ''))} className="w-full bg-transparent text-lg font-bold tracking-widest text-[#E8EFF8] mt-1 focus:outline-none" />
             </div>
           )}
           {pinSheet !== 'disable' && (
             <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
-              <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'New PIN (4–6 digits)' : 'PIN အသစ် (ဂဏန်း ၄ မှ ၆ လုံး)'}</label>
+              <label className="text-xs text-[#B4C6DC]">{lang === 'en' ? 'New PIN (4–6 digits)' : 'PIN အသစ် (ဂဏန်း ၄ မှ ၆ လုံး)'}</label>
               <input type="password" inputMode="numeric" maxLength={6} value={newPin} onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ''))} className="w-full bg-transparent text-lg font-bold tracking-widest text-[#E8EFF8] mt-1 focus:outline-none" />
             </div>
           )}
@@ -845,16 +947,16 @@ export const SettingsView: React.FC<{
         <form onSubmit={handleAuthSubmit} className="space-y-3">
           {authSheet === 'register' && (
             <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
-              <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Display Name' : 'အမည်'}</label>
+              <label className="text-xs text-[#B4C6DC]">{lang === 'en' ? 'Display Name' : 'အမည်'}</label>
               <input type="text" value={displayName} onChange={(e) => setDisplayName(e.target.value)} className="w-full bg-transparent text-sm text-[#E8EFF8] mt-0.5 focus:outline-none" />
             </div>
           )}
           <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
-            <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Email *' : 'အီးမေးလ် *'}</label>
+            <label className="text-xs text-[#B4C6DC]">{lang === 'en' ? 'Email *' : 'အီးမေးလ် *'}</label>
             <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="name@example.com" className="w-full bg-transparent text-sm text-[#E8EFF8] mt-0.5 focus:outline-none" />
           </div>
           <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-2.5">
-            <label className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Password (min 6 chars) *' : 'စကားဝှက် (အနည်းဆုံး ၆ လုံး) *'}</label>
+            <label className="text-xs text-[#B4C6DC]">{lang === 'en' ? 'Password (min 6 chars) *' : 'စကားဝှက် (အနည်းဆုံး ၆ လုံး) *'}</label>
             <input type="password" required minLength={6} value={password} onChange={(e) => setPassword(e.target.value)} className="w-full bg-transparent text-sm text-[#E8EFF8] mt-0.5 focus:outline-none" />
           </div>
           {authErr && <p className="text-xs text-rose-300">{authErr}</p>}

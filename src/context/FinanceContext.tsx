@@ -20,6 +20,7 @@ import {
   SyncDiagnostics,
   SyncResolutionChoice,
   SyncStatus,
+  SyncTombstones,
   Tag,
   Transaction,
   TransactionTemplate,
@@ -76,18 +77,31 @@ import { ImportSummary, JsonImportSummary } from '../utils/importExport';
 import { OversightDecision, OversightRequest, runSecurityOversight } from '../utils/securityOversight';
 import {
   buildCloudReplacedState,
+  buildDeterministicConflictFallback,
   buildMergedResolutionState,
+  canAutoApplyAiDecision,
   classifySyncError,
   computeCanonicalContentHash,
   evaluateSyncPlan,
   fetchSupabaseSyncRow,
+  getDeviceId,
+  getDeviceName,
+  getEnvelopeMeta,
+  getSupabaseConfigStatus,
+  isLocalMutationId,
   loadSupabaseSession,
+  makeMutationId,
+  mergeTombstones,
   pushFinanceWebV1,
+  requestAiConflictDecision,
+  SAME_BROWSER_SYNC_CHANNEL,
   saveSyncMeta,
+  SupabaseRealtimeClient,
   supabaseLogout,
   supabaseSignAuth,
   SupabaseSyncRow,
   toFinanceWebV1Envelope,
+  tombstoneKey,
 } from '../utils/supabaseSync';
 
 const STORAGE_KEY = 'ngwe_sayin_finance_data_v1';
@@ -104,6 +118,14 @@ const EMPTY_SYNC_DIAGNOSTICS: SyncDiagnostics = {
   lastErrorMessage: null,
   parseWarnings: [],
   updatedAt: null,
+  mode: 'idle',
+  realtimeStatus: 'disconnected',
+  lastRevision: 0,
+  lastRemoteDeviceId: null,
+  onlineDevices: [],
+  lastAiDecision: null,
+  configMissing: false,
+  configMissingDetail: null,
 };
 
 function loadSyncDiagnostics(): SyncDiagnostics {
@@ -311,9 +333,12 @@ interface FinanceContextValue {
   syncNow: () => Promise<void>;
   pullCloudBackup: (
     sessionOverride?: AuthSession,
-    triggerOverride?: SyncConflictTrigger
+    triggerOverride?: SyncConflictTrigger,
+    opts?: { silent?: boolean }
   ) => Promise<{ ok: boolean; error?: string; conflictCount?: number; pulledCount?: number }>;
   resolveSyncConflict: (conflict: SyncConflict, choice: 'local' | 'remote') => void;
+  remoteUpdateNotice: { count: number; at: string; deviceName?: string } | null;
+  dismissRemoteUpdateNotice: () => void;
 
   // Raw finance snapshot for server-side exact computation in Nova Finance mode (NEVER includes hiddenNotes/PIN/keys!)
   buildNovaRawSnapshot: () => Record<string, unknown>;
@@ -388,6 +413,7 @@ function loadAndMigrateState(): AppDataState {
       dismissedDemoSignatures: Array.isArray(parsed.dismissedDemoSignatures)
         ? parsed.dismissedDemoSignatures
         : [],
+      tombstones: parsed.tombstones && typeof parsed.tombstones === 'object' ? parsed.tombstones : {},
       settings: {
         ...DEFAULT_SETTINGS,
         ...(parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {}),
@@ -473,10 +499,20 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [pendingSyncConflict, setPendingSyncConflict] = useState<PendingSyncConflict | null>(null);
   const [syncConflictSheetOpen, setSyncConflictSheetOpen] = useState(false);
   const [syncConflictBusy, setSyncConflictBusy] = useState(false);
+  const [remoteUpdateNotice, setRemoteUpdateNotice] = useState<{ count: number; at: string; deviceName?: string } | null>(null);
+  const dismissRemoteUpdateNotice = useCallback(() => setRemoteUpdateNotice(null), []);
   const lastRemoteRowRef = useRef<SupabaseSyncRow | null>(null);
   const dataRef = useRef<AppDataState>(data);
   const autoPulledBootRef = useRef(false);
   const syncInFlightRef = useRef(false);
+  const isApplyingRemoteRef = useRef(false);
+  const realtimeClientRef = useRef<SupabaseRealtimeClient | null>(null);
+  const realtimeConnectedRef = useRef(false);
+  const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
+  const lastRemoteToastAtRef = useRef(0);
+  const lastDebouncedPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastRealtimePullTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aiDecidingConflictRef = useRef<string | null>(null);
   const recentRequestIdsRef = useRef<Set<string>>(new Set());
   const lastActionSigRef = useRef<{ sig: string; at: number }>({ sig: '', at: 0 });
 
@@ -743,7 +779,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     showSnackbar(tr('စစ်ဆေးမှု မှတ်တမ်း ရှင်းလင်းပြီးပါပြီ', 'Oversight log cleared'));
   }, [showSnackbar, tr]);
 
-  // Helper to record change history + enqueue offline sync item
+  // Helper to record change history + enqueue offline sync item + tombstones on deletes
   const appendHistory = useCallback(
     (
       prev: AppDataState,
@@ -753,9 +789,15 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       summary: string,
       before: unknown | null,
       after: unknown | null
-    ): { history: HistoryEntry[]; syncQueue: AppDataState['syncQueue']; historyId: string } => {
+    ): {
+      history: HistoryEntry[];
+      syncQueue: AppDataState['syncQueue'];
+      tombstones: NonNullable<AppDataState['tombstones']>;
+      historyId: string;
+    } => {
       const now = new Date().toISOString();
       const historyId = generateId('h');
+      const mutationId = makeMutationId();
       const entry: HistoryEntry = {
         id: historyId,
         timestamp: now,
@@ -773,10 +815,45 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         entityType,
         action,
         entityId,
+        mutationId,
       };
+      const nextTombstones = { ...(prev.tombstones || {}) };
+      const collMap: Record<string, 'wallets' | 'transactions' | 'debts' | 'recurringRules' | 'budgets' | 'savingsGoals' | 'categories' | 'tags'> = {
+        wallet: 'wallets',
+        transaction: 'transactions',
+        debt: 'debts',
+        recurring: 'recurringRules',
+        budget: 'budgets',
+        goal: 'savingsGoals',
+        category: 'categories',
+        tag: 'tags',
+      };
+      const coll = collMap[entityType];
+      if (
+        coll &&
+        entityId &&
+        entityId !== 'bulk_tx' &&
+        entityId !== 'demo_data' &&
+        entityId !== 'demo_load' &&
+        entityId !== 'sync_conflict' &&
+        entityId !== 'sync_conflict_backup' &&
+        entityId !== 'sync_ai_decision' &&
+        entityId !== 'csv_import' &&
+        entityId !== 'json_import'
+      ) {
+        if (action === 'delete') {
+          nextTombstones[tombstoneKey(coll, entityId)] = {
+            deletedAt: now,
+            deviceId: getDeviceId(),
+          };
+        } else if (action === 'create') {
+          delete nextTombstones[tombstoneKey(coll, entityId)];
+        }
+      }
       return {
         history: [entry, ...prev.history].slice(0, 200),
         syncQueue: [...prev.syncQueue, queueItem],
+        tombstones: nextTombstones,
         historyId,
       };
     },
@@ -953,7 +1030,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (!existing) return prev;
         const meta = appendHistory(prev, 'wallet', id, 'delete', tr(`ပိုက်ဆံအိတ် "${existing.name}" ဖျက်ပြီး`, `Deleted wallet "${existing.name}"`), existing, null);
         historyId = meta.historyId;
-        return { ...prev, wallets: prev.wallets.filter((w) => w.id !== id), history: meta.history, syncQueue: meta.syncQueue };
+        return { ...prev, wallets: prev.wallets.filter((w) => w.id !== id), history: meta.history, syncQueue: meta.syncQueue, tombstones: meta.tombstones };
       });
       if (blocked) {
         showSnackbar(tr('အနည်းဆုံး ပိုက်ဆံအိတ် ၁ ခု ရှိနေရပါမည်', 'At least 1 wallet is required'), 'error');
@@ -1315,6 +1392,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           transactions: prev.transactions.filter((t) => t.id !== id),
           history: meta.history,
           syncQueue: meta.syncQueue,
+          tombstones: meta.tombstones,
         };
       });
       showSnackbar(tr('မှတ်တမ်း ဖျက်ပြီးပါပြီ', 'Transaction deleted'), 'default', historyId);
@@ -1358,12 +1436,19 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           null
         );
         historyId = meta.historyId;
+        const bulkTombstones = { ...(meta.tombstones || {}) };
+        const delNow = new Date().toISOString();
+        const selfDev = getDeviceId();
+        for (const t of affected) {
+          bulkTombstones[tombstoneKey('transactions', t.id)] = { deletedAt: delNow, deviceId: selfDev };
+        }
         return {
           ...prev,
           debts: nextDebts,
           transactions: prev.transactions.filter((t) => !idSet.has(t.id)),
           history: meta.history,
           syncQueue: meta.syncQueue,
+          tombstones: bulkTombstones,
         };
       });
       if (count > 0) {
@@ -1478,6 +1563,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           budgets: prev.budgets.filter((b) => b.categoryId !== id),
           history: meta.history,
           syncQueue: meta.syncQueue,
+          tombstones: meta.tombstones,
         };
       });
       showSnackbar(tr('အမျိုးအစား ဖျက်ပြီးပါပြီ', 'Category deleted'), 'default', historyId);
@@ -1525,6 +1611,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           })),
           history: meta.history,
           syncQueue: meta.syncQueue,
+          tombstones: meta.tombstones,
         };
       });
       showSnackbar(tr('Tag ဖျက်ပြီးပါပြီ', 'Tag deleted'), 'default', historyId);
@@ -1564,7 +1651,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (!existing) return prev;
         const meta = appendHistory(prev, 'budget', id, 'delete', tr(`ဖျက်ခဲ့သည် · ဘတ်ဂျက် (${formatKs(existing.monthlyLimit)})`, `Deleted · Budget (${formatMoney(existing.monthlyLimit, 'en')})`), existing, null);
         historyId = meta.historyId;
-        return { ...prev, budgets: prev.budgets.filter((b) => b.id !== id), history: meta.history, syncQueue: meta.syncQueue };
+        return { ...prev, budgets: prev.budgets.filter((b) => b.id !== id), history: meta.history, syncQueue: meta.syncQueue, tombstones: meta.tombstones };
       });
       showSnackbar(tr('ဘတ်ဂျက် ဖျက်ပြီးပါပြီ', 'Budget deleted'), 'default', historyId);
     },
@@ -1601,7 +1688,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (!existing) return prev;
         const meta = appendHistory(prev, 'recurring', id, 'delete', tr(`ဖျက်ခဲ့သည် · ${existing.title} (${formatKs(existing.amount)})`, `Deleted · ${existing.title} (${formatMoney(existing.amount, 'en')})`), existing, null);
         historyId = meta.historyId;
-        return { ...prev, recurringRules: prev.recurringRules.filter((r) => r.id !== id), history: meta.history, syncQueue: meta.syncQueue };
+        return { ...prev, recurringRules: prev.recurringRules.filter((r) => r.id !== id), history: meta.history, syncQueue: meta.syncQueue, tombstones: meta.tombstones };
       });
       showSnackbar(tr('ပုံမှန်စာရင်း ဖျက်ပြီးပါပြီ', 'Recurring rule deleted'), 'default', historyId);
     },
@@ -1717,7 +1804,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (!existing) return prev;
         const meta = appendHistory(prev, 'debt', id, 'delete', tr(`ဖျက်ခဲ့သည် · ${existing.person} (${formatKs(existing.amount)})`, `Deleted · ${existing.person} (${formatMoney(existing.amount, 'en')})`), existing, null);
         historyId = meta.historyId;
-        return { ...prev, debts: prev.debts.filter((d) => d.id !== id), history: meta.history, syncQueue: meta.syncQueue };
+        return { ...prev, debts: prev.debts.filter((d) => d.id !== id), history: meta.history, syncQueue: meta.syncQueue, tombstones: meta.tombstones };
       });
       showSnackbar(tr('အကြွေးစာရင်း ဖျက်ပြီးပါပြီ', 'Debt deleted'), 'default', historyId);
     },
@@ -1857,7 +1944,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (!existing) return prev;
         const meta = appendHistory(prev, 'goal', id, 'delete', tr(`ဖျက်ခဲ့သည် · ${existing.name} (${formatKs(existing.targetAmount)})`, `Deleted · ${existing.name} (${formatMoney(existing.targetAmount, 'en')})`), existing, null);
         historyId = meta.historyId;
-        return { ...prev, savingsGoals: prev.savingsGoals.filter((g) => g.id !== id), history: meta.history, syncQueue: meta.syncQueue };
+        return { ...prev, savingsGoals: prev.savingsGoals.filter((g) => g.id !== id), history: meta.history, syncQueue: meta.syncQueue, tombstones: meta.tombstones };
       });
       showSnackbar(tr('စုငွေပန်းတိုင် ဖျက်ပြီးပါပြီ', 'Savings goal deleted'), 'default', historyId);
     },
@@ -2111,10 +2198,37 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // --- Settings ---
   const updateSettings = useCallback((partial: Partial<AppSettings>) => {
-    setData((prev) => ({
-      ...prev,
-      settings: { ...prev.settings, ...partial },
-    }));
+    setData((prev) => {
+      const syncedKeys: (keyof AppSettings)[] = [
+        'profileName',
+        'avatarType',
+        'avatarIcon',
+        'avatarAnimatedId',
+        'avatarColor',
+        'avatarPhotoDataUrl',
+        'themeId',
+        'appIconId',
+      ];
+      const touchesSynced = syncedKeys.some((k) => k in partial);
+      const nextQueue = touchesSynced
+        ? [
+            ...prev.syncQueue,
+            {
+              id: generateId('sq'),
+              timestamp: new Date().toISOString(),
+              entityType: 'settings' as HistoryEntityType,
+              action: 'update' as HistoryAction,
+              entityId: 'profile_settings',
+              mutationId: makeMutationId(),
+            },
+          ]
+        : prev.syncQueue;
+      return {
+        ...prev,
+        syncQueue: nextQueue,
+        settings: { ...prev.settings, ...partial },
+      };
+    });
   }, []);
 
   // --- Undo ---
@@ -2247,6 +2361,36 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             break;
           }
           case 'settings': {
+            if (entry.entityId === 'sync_conflict_backup' && entry.before && typeof entry.before === 'object') {
+              const snapWrap = entry.before as { kind?: string; stateSnapshot?: Partial<AppDataState> };
+              const snap = snapWrap.stateSnapshot;
+              if (snapWrap.kind === 'sync_backup' && snap) {
+                const nowIso = new Date().toISOString();
+                if (Array.isArray(snap.wallets)) next.wallets = snap.wallets;
+                if (Array.isArray(snap.transactions)) {
+                  next.transactions = snap.transactions.map((t) => ({ ...t, updatedAt: nowIso }));
+                }
+                if (Array.isArray(snap.debts)) next.debts = snap.debts;
+                if (Array.isArray(snap.recurringRules)) next.recurringRules = snap.recurringRules;
+                if (Array.isArray(snap.categories)) next.categories = snap.categories;
+                if (Array.isArray(snap.tags)) next.tags = snap.tags;
+                if (Array.isArray(snap.budgets)) next.budgets = snap.budgets;
+                if (Array.isArray(snap.savingsGoals)) next.savingsGoals = snap.savingsGoals;
+                next.tombstones = snap.tombstones || {};
+                next.syncQueue = [
+                  ...prev.syncQueue,
+                  {
+                    id: generateId('sq'),
+                    timestamp: nowIso,
+                    entityType: 'settings',
+                    action: 'import',
+                    entityId: 'sync_backup_restore',
+                    mutationId: makeMutationId(),
+                  },
+                ];
+                break;
+              }
+            }
             if (entry.entityId === 'demo_data' && entry.action === 'delete' && entry.before) {
               const snap = entry.before as DemoSnapshot;
               const addMissing = <T extends { id: string }>(curr: T[], restored: T[]): T[] => {
@@ -2279,8 +2423,43 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             return prev;
         }
 
+        // Clear tombstone if restoring a deleted item so sync does not re-delete it
+        if (entry.action === 'delete') {
+          const nextTombs = { ...(prev.tombstones || {}) };
+          const cmap: Record<string, 'wallets' | 'transactions' | 'debts' | 'recurringRules' | 'budgets' | 'savingsGoals' | 'categories' | 'tags'> = {
+            wallet: 'wallets',
+            transaction: 'transactions',
+            debt: 'debts',
+            recurring: 'recurringRules',
+            budget: 'budgets',
+            goal: 'savingsGoals',
+            category: 'categories',
+            tag: 'tags',
+          };
+          const c = cmap[entry.entityType];
+          if (c && entry.entityId === 'bulk_tx' && Array.isArray(entry.before)) {
+            for (const t of entry.before as Transaction[]) {
+              delete nextTombs[tombstoneKey('transactions', t.id)];
+            }
+          } else if (c && entry.entityId) {
+            delete nextTombs[tombstoneKey(c, entry.entityId)];
+          }
+          next.tombstones = nextTombs;
+        }
+
         didUndo = true;
         next.history = prev.history.map((h) => (h.id === historyId ? { ...h, undone: true } : h));
+        next.syncQueue = [
+          ...prev.syncQueue,
+          {
+            id: generateId('sq'),
+            timestamp: new Date().toISOString(),
+            entityType: entry.entityType,
+            action: 'update',
+            entityId: entry.entityId,
+            mutationId: makeMutationId(),
+          },
+        ];
         return next;
       });
       if (didUndo) {
@@ -2455,15 +2634,267 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [pendingSyncConflict, showSnackbar, tr]);
 
+  const notifyRemoteBroadcast = useCallback((info: { rev?: number; mutationId?: string }) => {
+    const devId = getDeviceId();
+    const devName = getDeviceName(devId);
+    try {
+      realtimeClientRef.current?.broadcastSyncUpdated({
+        rev: info.rev ?? 0,
+        mutationId: info.mutationId ?? '',
+      });
+    } catch {
+      // ignore broadcast errors
+    }
+    try {
+      broadcastChannelRef.current?.postMessage({
+        type: 'ngwe_sync_updated',
+        deviceId: devId,
+        deviceName: devName,
+        rev: info.rev,
+        mutationId: info.mutationId,
+        at: Date.now(),
+      });
+    } catch {
+      // ignore channel errors
+    }
+  }, []);
+
+  const idleLiveStatus = useCallback((): SyncStatus => {
+    if (!isOnline) return 'offline';
+    if (realtimeConnectedRef.current) return 'live';
+    if (authSession) return 'polling';
+    return 'synced';
+  }, [authSession, isOnline]);
+
+  const applyConflictChoiceInternal = useCallback(
+    async (
+      conflict: PendingSyncConflict,
+      choice: SyncResolutionChoice,
+      opts?: { autoAppliedByAi?: boolean }
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (!authSession) {
+        return { ok: false, error: tr('ဖြေရှင်းရန် အကောင့်မဝင်ရသေးပါ။', 'Not signed in.') };
+      }
+      if (!isOnline) {
+        const msg = tr('အင်တာနက် မရှိပါ။', 'You are offline.');
+        showSnackbar(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
+      const currentLocal = dataRef.current;
+      const remotePayload = conflict.remotePayload;
+      const remoteRow = (conflict.remoteRow || lastRemoteRowRef.current) as SupabaseSyncRow | null;
+      const beforeSummary = {
+        txCount: conflict.local.txCount,
+        cloudTxCount: conflict.cloud.txCount,
+        totalBalance: conflict.local.totalBalance,
+      };
+
+      const isDestructive = choice === 'cloud' || choice === 'local';
+      let losingBackupSnapshot: Record<string, unknown> | null = null;
+      if (isDestructive) {
+        const losingState =
+          choice === 'cloud'
+            ? currentLocal
+            : buildCloudReplacedState(currentLocal, remotePayload).nextState;
+        losingBackupSnapshot = {
+          kind: 'sync_backup',
+          losingSide: choice === 'cloud' ? 'local' : 'cloud',
+          capturedAt: new Date().toISOString(),
+          stateSnapshot: {
+            wallets: losingState.wallets,
+            transactions: losingState.transactions,
+            debts: losingState.debts,
+            recurringRules: losingState.recurringRules,
+            categories: losingState.categories,
+            tags: losingState.tags,
+            budgets: losingState.budgets,
+            savingsGoals: losingState.savingsGoals,
+            tombstones: losingState.tombstones || {},
+          },
+        };
+      }
+
+      let nextState: AppDataState;
+      let historySummary: string;
+      let addedFromCloud = 0;
+      let demoStripped = conflict.demoStrippedCount;
+
+      if (choice === 'merge') {
+        const built = buildMergedResolutionState(currentLocal, remotePayload);
+        nextState = built.nextState;
+        addedFromCloud = built.addedFromCloudCount;
+        demoStripped = built.demoStrippedCount;
+        historySummary = tr(
+          `${opts?.autoAppliedByAi ? 'AI အလိုအလျောက် ' : ''}Sync ပေါင်းစပ်ပြီး (Merge): စာရင်း ${nextState.transactions.length} ခု (Cloud မှ +${addedFromCloud}၊ ထပ်တူ ${built.duplicateSkippedCount} ကျော်ပြီး)`,
+          `${opts?.autoAppliedByAi ? 'AI auto-' : ''}Sync resolved (Merge): ${nextState.transactions.length} txs (+${addedFromCloud} from cloud, ${built.duplicateSkippedCount} dup skipped)`
+        );
+      } else if (choice === 'cloud') {
+        const built = buildCloudReplacedState(currentLocal, remotePayload);
+        nextState = built.nextState;
+        addedFromCloud = nextState.transactions.length;
+        demoStripped = built.demoStrippedCount;
+        historySummary = tr(
+          `${opts?.autoAppliedByAi ? 'AI အလိုအလျောက် ' : ''}Sync Cloud ကယူပြီး: စာရင်း ${beforeSummary.txCount} → ${nextState.transactions.length} ခု`,
+          `${opts?.autoAppliedByAi ? 'AI auto-' : ''}Sync resolved (Use cloud): replaced local (${beforeSummary.txCount} txs) with cloud (${nextState.transactions.length} txs)`
+        );
+      } else {
+        const strippedLocal = stripDemoFromState(currentLocal);
+        nextState = {
+          ...strippedLocal.next,
+          tombstones: mergeTombstones(
+            currentLocal.tombstones,
+            remotePayload.tombstones as SyncTombstones | undefined
+          ),
+        };
+        demoStripped = strippedLocal.removedCount;
+        historySummary = tr(
+          `${opts?.autoAppliedByAi ? 'AI အလိုအလျောက် ' : ''}Sync ဒီဖုန်းကဟာ ထားပြီး: Cloud (${beforeSummary.cloudTxCount} ခု) → ဒီဖုန်း (${nextState.transactions.length} ခု)`,
+          `${opts?.autoAppliedByAi ? 'AI auto-' : ''}Sync resolved (Keep this device): replaced cloud (${beforeSummary.cloudTxCount} txs) with local (${nextState.transactions.length} txs)`
+        );
+      }
+
+      const pushRes = await pushFinanceWebV1(
+        authSession,
+        (next) => setAuthSession(next),
+        nextState,
+        remoteRow,
+        { expectedRev: conflict.remoteRev }
+      );
+      lastRemoteRowRef.current = pushRes.row;
+      const nextContentHash = computeCanonicalContentHash(nextState);
+      saveSyncMeta(authSession.user.id, pushRes.hash, nextContentHash, pushRes.savedAt, pushRes.rev);
+
+      const afterSummary = {
+        choice,
+        autoAppliedByAi: Boolean(opts?.autoAppliedByAi),
+        txCount: nextState.transactions.length,
+        walletCount: nextState.wallets.length,
+        pushedCount: pushRes.pushedCount,
+        addedFromCloud,
+        rev: pushRes.rev,
+      };
+
+      isApplyingRemoteRef.current = true;
+      setData((prev) => {
+        let hist = prev.history;
+        if (losingBackupSnapshot) {
+          const bk = appendHistory(
+            prev,
+            'settings',
+            'sync_conflict_backup',
+            'delete',
+            tr(
+              `Sync မဖျက်မီ Backup (${choice === 'cloud' ? 'ဒီဖုန်း' : 'Cloud'} ဒေတာ)`,
+              `Pre-sync backup (${choice === 'cloud' ? 'local' : 'cloud'} snapshot)`
+            ),
+            losingBackupSnapshot,
+            null
+          );
+          hist = bk.history;
+        }
+        const meta = appendHistory(
+          { ...prev, history: hist },
+          'settings',
+          'sync_conflict',
+          'import',
+          historySummary,
+          beforeSummary,
+          afterSummary
+        );
+        return {
+          ...prev,
+          wallets: nextState.wallets,
+          transactions: nextState.transactions,
+          debts: nextState.debts,
+          recurringRules: nextState.recurringRules,
+          categories: nextState.categories,
+          tags: nextState.tags,
+          budgets: nextState.budgets,
+          savingsGoals: nextState.savingsGoals,
+          tombstones: nextState.tombstones || {},
+          demoStatus: nextState.demoStatus,
+          demoCleared: nextState.demoCleared,
+          dismissedDemoIds: nextState.dismissedDemoIds,
+          dismissedDemoSignatures: nextState.dismissedDemoSignatures,
+          history: meta.history,
+          syncQueue: [],
+          settings: {
+            ...prev.settings,
+            profileName: nextState.settings.profileName ?? prev.settings.profileName,
+            avatarType: nextState.settings.avatarType ?? prev.settings.avatarType,
+            avatarIcon: nextState.settings.avatarIcon ?? prev.settings.avatarIcon,
+            avatarAnimatedId: nextState.settings.avatarAnimatedId ?? prev.settings.avatarAnimatedId,
+            avatarColor: nextState.settings.avatarColor ?? prev.settings.avatarColor,
+            avatarPhotoDataUrl: nextState.settings.avatarPhotoDataUrl ?? prev.settings.avatarPhotoDataUrl,
+            themeId: nextState.settings.themeId ?? prev.settings.themeId,
+            appIconId: nextState.settings.appIconId ?? prev.settings.appIconId,
+            lastSyncedAt: pushRes.savedAt,
+            syncAccountEmail: authSession.user.email || prev.settings.syncAccountEmail,
+          },
+        };
+      });
+      window.setTimeout(() => {
+        isApplyingRemoteRef.current = false;
+      }, 250);
+
+      setPendingSyncConflict(null);
+      setSyncConflictSheetOpen(false);
+      setSyncConflicts([]);
+      setSyncStatus(idleLiveStatus());
+      setSyncError(null);
+      setSyncDiagnostics((prev) => ({
+        ...prev,
+        lastPulledCount: choice === 'local' ? 0 : addedFromCloud,
+        lastPushedCount: choice === 'cloud' && pushRes.skippedUnchanged ? 0 : pushRes.pushedCount,
+        lastDemoStrippedCount: demoStripped,
+        lastAction: 'sync',
+        lastEnvelopeVariant: conflict.envelopeVariant || 'finance_web_v1_v2',
+        lastErrorReason: null,
+        lastErrorMessage: null,
+        parseWarnings: conflict.parseWarnings,
+        lastRevision: pushRes.rev,
+        updatedAt: new Date().toISOString(),
+      }));
+
+      notifyRemoteBroadcast({ rev: pushRes.rev, mutationId: pushRes.mutationId });
+
+      const successToast =
+        choice === 'merge'
+          ? tr(
+              `${opts?.autoAppliedByAi ? 'AI ပေါင်းစပ်ပြီး' : 'ပေါင်းစပ်ပြီး'} — စာရင်း ${nextState.transactions.length} ခု (Cloud မှ +${addedFromCloud})`,
+              `${opts?.autoAppliedByAi ? 'AI merged' : 'Merged'} — ${nextState.transactions.length} txs (+${addedFromCloud})`
+            )
+          : choice === 'cloud'
+          ? tr(
+              `${opts?.autoAppliedByAi ? 'AI ' : ''}Cloud ကယူပြီး — စာရင်း ${nextState.transactions.length} ခု (Undo Backup သိမ်းပြီး)`,
+              `${opts?.autoAppliedByAi ? 'AI ' : ''}Replaced with cloud — ${nextState.transactions.length} txs (backup saved)`
+            )
+          : tr(
+              `${opts?.autoAppliedByAi ? 'AI ' : ''}ဒီဖုန်းကဟာ ထားပြီး — စာရင်း ${nextState.transactions.length} ခု (Undo Backup သိမ်းပြီး)`,
+              `${opts?.autoAppliedByAi ? 'AI ' : ''}Kept this device — pushed ${nextState.transactions.length} txs (backup saved)`
+            );
+      showSnackbar(successToast, 'success');
+      return { ok: true };
+    },
+    [appendHistory, authSession, idleLiveStatus, isOnline, notifyRemoteBroadcast, showSnackbar, tr]
+  );
+
   const triggerConflictDialog = useCallback(
-    (conflict: PendingSyncConflict, action: 'pull' | 'sync') => {
+    (conflict: PendingSyncConflict, action: 'pull' | 'sync' | 'realtime' | 'poll') => {
       lastRemoteRowRef.current = conflict.remoteRow as SupabaseSyncRow | null;
-      setPendingSyncConflict(conflict);
+      const conflictKey = `${conflict.localRev ?? 0}:${conflict.remoteRev ?? 0}:${conflict.local.txCount}:${conflict.cloud.txCount}`;
+      const withDeciding: PendingSyncConflict = {
+        ...conflict,
+        aiStatus: conflict.conflictSummary ? 'deciding' : 'idle',
+        aiDecision: null,
+      };
+      setPendingSyncConflict(withDeciding);
       setSyncConflictSheetOpen(true);
       setSyncStatus('conflict');
       const msg = tr(
-        'ဒေတာ ကွဲလွဲနေပါသည် — Merge / Cloud / Local တစ်ခု ရွေးချယ်ပါ။',
-        'Conflict detected — choose Merge, Use cloud, or Keep this device.'
+        'ဒေတာ ကွဲလွဲနေပါသည် — AI ဆုံးဖြတ်နေပါသည်…',
+        'Conflict detected — AI deciding…'
       );
       setSyncError(msg);
       setSyncDiagnostics((prev) => ({
@@ -2473,27 +2904,145 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         lastErrorReason: 'conflict',
         lastErrorMessage: msg,
         parseWarnings: conflict.parseWarnings,
+        lastRevision: conflict.remoteRev ?? prev.lastRevision,
+        lastRemoteDeviceId: conflict.remoteDeviceId ?? prev.lastRemoteDeviceId,
         updatedAt: new Date().toISOString(),
       }));
-      showSnackbar(msg, 'default');
+
+      // Kick off privacy-safe AI conflict decision (with key rotation & 10s timeout fallback)
+      const summary = conflict.conflictSummary;
+      if (!summary || aiDecidingConflictRef.current === conflictKey) return;
+      aiDecidingConflictRef.current = conflictKey;
+
+      void (async () => {
+        let decision;
+        try {
+          if (novaKeyState.keys.length > 0) {
+            const rot = await runWithGeminiKeyRotation((customApiKey, meta) =>
+              requestAiConflictDecision({
+                summary,
+                language: lang,
+                customApiKey,
+                keyMask: meta.mask,
+                timeoutMs: 10000,
+              })
+            );
+            decision = rot.result;
+          } else {
+            decision = await requestAiConflictDecision({
+              summary,
+              language: lang,
+              timeoutMs: 10000,
+            });
+          }
+        } catch (err) {
+          const note = err instanceof Error ? err.message : 'AI_FAILED';
+          decision = buildDeterministicConflictFallback(summary, note);
+        } finally {
+          aiDecidingConflictRef.current = null;
+        }
+
+        // Persist AI decision in diagnostics & Change History
+        setSyncDiagnostics((prev) => ({
+          ...prev,
+          lastAiDecision: decision,
+          updatedAt: new Date().toISOString(),
+        }));
+        setData((prev) => {
+          const meta = appendHistory(
+            prev,
+            'settings',
+            'sync_ai_decision',
+            'update',
+            tr(
+              `AI Sync ဆုံးဖြတ်ချက်: ${decision.decision} (${Math.round(decision.confidence * 100)}% · ${decision.source})`,
+              `AI sync decision: ${decision.decision} (${Math.round(decision.confidence * 100)}% · ${decision.source})`
+            ),
+            null,
+            {
+              decision: decision.decision,
+              confidence: decision.confidence,
+              source: decision.source,
+              reason_my: decision.reason_my,
+              reason_en: decision.reason_en,
+            }
+          );
+          return { ...prev, history: meta.history };
+        });
+
+        const shouldAuto = canAutoApplyAiDecision(decision, summary);
+        if (shouldAuto) {
+          const mappedChoice: SyncResolutionChoice =
+            decision.decision === 'use_cloud'
+              ? 'cloud'
+              : decision.decision === 'keep_device'
+              ? 'local'
+              : 'merge';
+          try {
+            await applyConflictChoiceInternal(
+              { ...conflict, aiStatus: decision.source === 'ai' ? 'done' : 'fallback', aiDecision: decision },
+              mappedChoice,
+              { autoAppliedByAi: true }
+            );
+            return;
+          } catch {
+            // Fall through to dialog if auto-apply push fails
+          }
+        }
+
+        setPendingSyncConflict((curr) =>
+          curr ? { ...curr, aiStatus: decision.source === 'ai' ? 'done' : 'fallback', aiDecision: decision } : curr
+        );
+        const promptMsg =
+          lang === 'en'
+            ? `Conflict — AI suggests ${decision.decision} (${Math.round(decision.confidence * 100)}%). Please confirm.`
+            : `ဒေတာ ကွဲလွဲနေပါသည် — AI အကြံပြု: ${decision.decision} (${Math.round(decision.confidence * 100)}%)`;
+        setSyncError(promptMsg);
+      })();
     },
-    [showSnackbar, tr]
+    [appendHistory, applyConflictChoiceInternal, lang, novaKeyState.keys.length, runWithGeminiKeyRotation, tr]
   );
 
   const pullCloudBackup = useCallback(
     async (
       sessionOverride?: AuthSession,
-      triggerOverride?: SyncConflictTrigger
+      triggerOverride?: SyncConflictTrigger,
+      opts?: { silent?: boolean }
     ): Promise<{ ok: boolean; error?: string; conflictCount?: number; pulledCount?: number }> => {
+      const silent = Boolean(opts?.silent);
       const session = sessionOverride || authSession;
       const trigger: SyncConflictTrigger = triggerOverride || 'pull';
+      const actionTag: SyncDiagnostics['lastAction'] =
+        trigger === 'realtime' ? 'realtime' : trigger === 'poll' ? 'poll' : 'pull';
+
+      const cfg = getSupabaseConfigStatus();
+      if (!cfg.configured) {
+        const msg = tr(
+          'Supabase env (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) မပြည့်စုံပါ။',
+          'Missing Supabase env (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY).'
+        );
+        setSyncStatus('error');
+        setSyncError(msg);
+        setSyncDiagnostics((prev) => ({
+          ...prev,
+          configMissing: true,
+          configMissingDetail: msg,
+          lastAction: actionTag,
+          lastErrorReason: 'config',
+          lastErrorMessage: msg,
+          updatedAt: new Date().toISOString(),
+        }));
+        return { ok: false, error: msg };
+      }
+
       if (!session) {
+        if (silent) return { ok: false };
         const msg = tr('အကောင့်ဝင်ရောက်ထားခြင်း မရှိပါ။', 'Not signed in.');
         setSyncStatus('error');
         setSyncError(msg);
         setSyncDiagnostics((prev) => ({
           ...prev,
-          lastAction: 'pull',
+          lastAction: actionTag,
           lastErrorReason: 'auth',
           lastErrorMessage: msg,
           updatedAt: new Date().toISOString(),
@@ -2501,12 +3050,13 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: false, error: msg };
       }
       if (!isOnline) {
+        if (silent) return { ok: false };
         const msg = tr('အင်တာနက် မရှိပါ။', 'You are offline.');
         setSyncStatus('offline');
         setSyncError(msg);
         setSyncDiagnostics((prev) => ({
           ...prev,
-          lastAction: 'pull',
+          lastAction: actionTag,
           lastErrorReason: 'network',
           lastErrorMessage: msg,
           updatedAt: new Date().toISOString(),
@@ -2514,36 +3064,45 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: false, error: msg };
       }
 
-      const ov = await runOversightCheck({
-        action: 'sync_pull',
-        summary: 'Pull finance_web_v1 from Supabase',
-      });
-      if (!ov.allowed) {
-        setSyncStatus('error');
-        setSyncError(ov.entry.reason);
-        setSyncDiagnostics((prev) => ({
-          ...prev,
-          lastAction: 'pull',
-          lastErrorReason: 'oversight',
-          lastErrorMessage: ov.entry.reason,
-          updatedAt: new Date().toISOString(),
-        }));
-        showSnackbar(ov.entry.reason, 'error');
-        return { ok: false, error: ov.entry.reason };
+      if (!silent) {
+        const ov = await runOversightCheck({
+          action: 'sync_pull',
+          summary: 'Pull finance_web_v1 from Supabase',
+        });
+        if (!ov.allowed) {
+          setSyncStatus('error');
+          setSyncError(ov.entry.reason);
+          setSyncDiagnostics((prev) => ({
+            ...prev,
+            lastAction: actionTag,
+            lastErrorReason: 'oversight',
+            lastErrorMessage: ov.entry.reason,
+            updatedAt: new Date().toISOString(),
+          }));
+          showSnackbar(ov.entry.reason, 'error');
+          return { ok: false, error: ov.entry.reason };
+        }
       }
 
       if (syncInFlightRef.current) {
         return { ok: false, error: tr('Sync လုပ်ဆောင်နေဆဲ ဖြစ်ပါသည်...', 'Sync already in progress...') };
       }
       syncInFlightRef.current = true;
-      setSyncStatus('syncing');
-      setSyncError(null);
+      if (!silent) {
+        setSyncStatus('syncing');
+        setSyncError(null);
+      }
       try {
         const row = await fetchSupabaseSyncRow(session, (next) => setAuthSession(next));
+        const remoteMeta = getEnvelopeMeta(row);
         lastRemoteRowRef.current = row;
         const plan = evaluateSyncPlan(dataRef.current, row, session.user.id, trigger);
 
         if (plan.kind === 'not_found') {
+          if (silent) {
+            setSyncStatus(idleLiveStatus());
+            return { ok: true, conflictCount: 0, pulledCount: 0 };
+          }
           const msg = tr(
             'Cloud တွင် ဤအကောင့်အတွက် finance_web_v1 ဒေတာ မတွေ့သေးပါ။',
             'No finance_web_v1 data found for this account in cloud yet.'
@@ -2552,7 +3111,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setSyncError(msg);
           setSyncDiagnostics((prev) => ({
             ...prev,
-            lastAction: 'pull',
+            lastAction: actionTag,
             lastEnvelopeVariant: null,
             lastErrorReason: 'not_found',
             lastErrorMessage: msg,
@@ -2572,26 +3131,27 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setSyncError(msg);
           setSyncDiagnostics((prev) => ({
             ...prev,
-            lastAction: 'pull',
+            lastAction: actionTag,
             lastEnvelopeVariant: 'invalid',
             lastErrorReason: 'format',
             lastErrorMessage: msg,
             parseWarnings: [plan.error, ...plan.warnings].slice(0, 20),
             updatedAt: new Date().toISOString(),
           }));
-          showSnackbar(msg, 'error');
+          if (!silent) showSnackbar(msg, 'error');
           return { ok: false, error: msg };
         }
 
         if (plan.kind === 'conflict') {
-          triggerConflictDialog(plan.conflict, 'pull');
+          triggerConflictDialog(plan.conflict, actionTag);
           return { ok: true, conflictCount: 1, pulledCount: 0 };
         }
 
         if (plan.kind === 'auto_pull') {
           const syncedTime = plan.savedAt || row?.updated_at || new Date().toISOString();
           const envHash = toFinanceWebV1Envelope(plan.cloudState).hash;
-          saveSyncMeta(session.user.id, envHash, plan.cloudHash, syncedTime);
+          saveSyncMeta(session.user.id, envHash, plan.cloudHash, syncedTime, remoteMeta.rev);
+          isApplyingRemoteRef.current = true;
           setData((prev) => ({
             ...prev,
             wallets: plan.cloudState.wallets,
@@ -2602,6 +3162,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             tags: plan.cloudState.tags,
             budgets: plan.cloudState.budgets,
             savingsGoals: plan.cloudState.savingsGoals,
+            tombstones: mergeTombstones(prev.tombstones, plan.cloudState.tombstones),
             demoStatus: plan.cloudState.demoStatus,
             demoCleared: plan.cloudState.demoCleared,
             dismissedDemoIds: plan.cloudState.dismissedDemoIds,
@@ -2621,96 +3182,127 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
               syncAccountEmail: session.user.email || prev.settings.syncAccountEmail,
             },
           }));
+          window.setTimeout(() => {
+            isApplyingRemoteRef.current = false;
+          }, 250);
+
           setPendingSyncConflict(null);
           setSyncConflictSheetOpen(false);
           setSyncConflicts([]);
-          setSyncStatus('synced');
+          setSyncStatus(idleLiveStatus());
           setSyncError(null);
           setSyncDiagnostics((prev) => ({
             ...prev,
-            lastAction: 'pull',
+            lastAction: actionTag,
             lastPulledCount: plan.pulledCount,
             lastDemoStrippedCount: plan.demoStrippedCount,
             lastEnvelopeVariant: plan.variant,
             lastErrorReason: null,
             lastErrorMessage: null,
             parseWarnings: plan.warnings,
+            lastRevision: remoteMeta.rev || prev.lastRevision,
+            lastRemoteDeviceId: remoteMeta.deviceId || prev.lastRemoteDeviceId,
             updatedAt: new Date().toISOString(),
           }));
-          const stripNote =
-            plan.demoStrippedCount > 0
-              ? tr(` (Demo ${plan.demoStrippedCount} ခု ဖယ်ရှားပြီး)`, ` (removed ${plan.demoStrippedCount} demo items)`)
-              : '';
-          showSnackbar(
-            tr(
-              `Cloud မှ မှတ်တမ်း ${plan.pulledCount} ခု ဆွဲယူပြီးပါပြီ${stripNote}`,
-              `Pulled ${plan.pulledCount} records from cloud${stripNote}`
-            ),
-            'success'
-          );
+
+          setRemoteUpdateNotice((prev) => ({
+            count: (prev?.count || 0) + 1,
+            at: syncedTime,
+            deviceName: remoteMeta.deviceId ? getDeviceName(remoteMeta.deviceId) : undefined,
+          }));
+
+          if (silent) {
+            const nowMs = Date.now();
+            if (nowMs - lastRemoteToastAtRef.current > 4000) {
+              lastRemoteToastAtRef.current = nowMs;
+              showSnackbar(
+                tr('အခြားစက်မှ update ရရှိသည်', 'Updated from another device'),
+                'success'
+              );
+            }
+          } else {
+            const stripNote =
+              plan.demoStrippedCount > 0
+                ? tr(` (Demo ${plan.demoStrippedCount} ခု ဖယ်ရှားပြီး)`, ` (removed ${plan.demoStrippedCount} demo items)`)
+                : '';
+            showSnackbar(
+              tr(
+                `Cloud မှ မှတ်တမ်း ${plan.pulledCount} ခု ဆွဲယူပြီးပါပြီ${stripNote}`,
+                `Pulled ${plan.pulledCount} records from cloud${stripNote}`
+              ),
+              'success'
+            );
+          }
           return { ok: true, conflictCount: 0, pulledCount: plan.pulledCount };
         }
 
         if (plan.kind === 'identical') {
           const syncedTime = plan.savedAt || row?.updated_at || new Date().toISOString();
           const envHash = toFinanceWebV1Envelope(plan.localRealState).hash;
-          saveSyncMeta(session.user.id, envHash, plan.localHash, syncedTime);
-          setData((prev) => ({
-            ...prev,
-            syncQueue: [],
-            settings: {
-              ...prev.settings,
-              lastSyncedAt: syncedTime,
-              syncAccountEmail: session.user.email || prev.settings.syncAccountEmail,
-            },
-          }));
+          saveSyncMeta(session.user.id, envHash, plan.localHash, syncedTime, remoteMeta.rev);
+          if (!silent) {
+            setData((prev) => ({
+              ...prev,
+              syncQueue: [],
+              settings: {
+                ...prev.settings,
+                lastSyncedAt: syncedTime,
+                syncAccountEmail: session.user.email || prev.settings.syncAccountEmail,
+              },
+            }));
+          }
           setPendingSyncConflict(null);
           setSyncConflictSheetOpen(false);
           setSyncConflicts([]);
-          setSyncStatus('synced');
+          setSyncStatus(idleLiveStatus());
           setSyncError(null);
           setSyncDiagnostics((prev) => ({
             ...prev,
-            lastAction: 'pull',
+            lastAction: actionTag,
             lastPulledCount: 0,
             lastDemoStrippedCount: plan.demoStrippedCount,
             lastEnvelopeVariant: plan.variant,
             lastErrorReason: null,
             lastErrorMessage: null,
             parseWarnings: plan.warnings,
+            lastRevision: remoteMeta.rev || prev.lastRevision,
             updatedAt: new Date().toISOString(),
           }));
-          showSnackbar(tr('Cloud နှင့် ဒေတာ တူညီနေပြီးသားပါ။', 'Already up to date with cloud.'), 'success');
+          if (!silent) {
+            showSnackbar(tr('Cloud နှင့် ဒေတာ တူညီနေပြီးသားပါ။', 'Already up to date with cloud.'), 'success');
+          }
           return { ok: true, conflictCount: 0, pulledCount: 0 };
         }
 
-        // auto_push (only local changed or cloud empty during pull) or noop
         setPendingSyncConflict(null);
         setSyncConflictSheetOpen(false);
         setSyncConflicts([]);
-        setSyncStatus('synced');
+        setSyncStatus(idleLiveStatus());
         setSyncError(null);
         setSyncDiagnostics((prev) => ({
           ...prev,
-          lastAction: 'pull',
+          lastAction: actionTag,
           lastPulledCount: 0,
           lastDemoStrippedCount: plan.demoStrippedCount,
           lastEnvelopeVariant: plan.variant,
           lastErrorReason: null,
           lastErrorMessage: null,
           parseWarnings: plan.warnings,
+          lastRevision: remoteMeta.rev || prev.lastRevision,
           updatedAt: new Date().toISOString(),
         }));
-        if (plan.kind === 'auto_push') {
-          showSnackbar(
-            tr(
-              'Cloud တွင် အပြောင်းအလဲမရှိပါ — ဒီဖုန်းမှ ပြင်ထားသည်များကို Sync now ဖြင့် ပို့နိုင်ပါသည်။',
-              'Cloud unchanged — tap Sync now to push your local changes.'
-            ),
-            'default'
-          );
-        } else {
-          showSnackbar(tr('Cloud နှင့် စက်တွင်း နှစ်ခုလုံး ဗလာဖြစ်နေပါသည်။', 'Both local and cloud are empty.'), 'default');
+        if (!silent) {
+          if (plan.kind === 'auto_push') {
+            showSnackbar(
+              tr(
+                'Cloud တွင် အပြောင်းအလဲမရှိပါ — ဒီဖုန်းမှ ပြင်ထားသည်များကို Sync now ဖြင့် ပို့နိုင်ပါသည်။',
+                'Cloud unchanged — tap Sync now to push your local changes.'
+              ),
+              'default'
+            );
+          } else {
+            showSnackbar(tr('Cloud နှင့် စက်တွင်း နှစ်ခုလုံး ဗလာဖြစ်နေပါသည်။', 'Both local and cloud are empty.'), 'default');
+          }
         }
         return { ok: true, conflictCount: 0, pulledCount: 0 };
       } catch (e) {
@@ -2719,18 +3311,18 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setSyncError(classified.message);
         setSyncDiagnostics((prev) => ({
           ...prev,
-          lastAction: 'pull',
+          lastAction: actionTag,
           lastErrorReason: classified.reason,
           lastErrorMessage: classified.message,
           updatedAt: new Date().toISOString(),
         }));
-        showSnackbar(classified.message, 'error');
+        if (!silent) showSnackbar(classified.message, 'error');
         return { ok: false, error: classified.message };
       } finally {
         syncInFlightRef.current = false;
       }
     },
-    [authSession, isOnline, lang, runOversightCheck, showSnackbar, tr, triggerConflictDialog]
+    [authSession, idleLiveStatus, isOnline, lang, runOversightCheck, showSnackbar, tr, triggerConflictDialog]
   );
 
   const registerSyncAccount = useCallback(
@@ -2776,6 +3368,9 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const logoutSyncAccount = useCallback(async () => {
+    realtimeClientRef.current?.disconnect();
+    realtimeClientRef.current = null;
+    realtimeConnectedRef.current = false;
     await supabaseLogout(authSession);
     setAuthSession(null);
     lastRemoteRowRef.current = null;
@@ -2784,8 +3379,33 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setSyncConflictSheetOpen(false);
     setSyncError(null);
     setSyncStatus(isOnline ? 'idle' : 'offline');
+    setSyncDiagnostics((prev) => ({
+      ...prev,
+      mode: 'idle',
+      realtimeStatus: 'disconnected',
+      onlineDevices: [],
+    }));
     showSnackbar(tr('အကောင့်မှ ထွက်လိုက်ပါပြီ', 'Signed out'));
   }, [authSession, isOnline, showSnackbar, tr]);
+
+  // Check Supabase config status on mount
+  useEffect(() => {
+    const cfg = getSupabaseConfigStatus();
+    if (!cfg.configured) {
+      setSyncDiagnostics((prev) => ({
+        ...prev,
+        configMissing: true,
+        configMissingDetail: `Missing: ${cfg.missingKeys.join(', ')}`,
+      }));
+    } else if (syncDiagnostics.configMissing) {
+      setSyncDiagnostics((prev) => ({
+        ...prev,
+        configMissing: false,
+        configMissingDetail: null,
+      }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Auto-pull once on app boot when an active Supabase session is already saved
   useEffect(() => {
@@ -2795,11 +3415,13 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     void pullCloudBackup(authSession, 'login');
   }, [authSession, isOnline, pullCloudBackup]);
 
-  // Smart single-copy sync: auto-handles empty/identical/one-side-changed,
-  // and ALWAYS asks the user (Merge / Use cloud / Keep this device) on real conflict.
-  const syncNow = useCallback(async () => {
+  // Smart single-copy sync: CAS expectedRev check, auto-handles empty/identical/one-side-changed,
+  // invokes AI conflict decision on real conflict, and broadcasts live updates to other devices/tabs.
+  const syncNow = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = Boolean(opts?.silent);
     if (!authSession) return;
     if (!isOnline) {
+      if (silent) return;
       const msg = tr('အင်တာနက် မရှိပါ။', 'You are offline.');
       setSyncStatus('offline');
       setSyncError(msg);
@@ -2813,30 +3435,35 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return;
     }
 
-    const ov = await runOversightCheck({
-      action: 'sync_push',
-      summary: `Sync finance_web_v1 (${dataRef.current.transactions.length} txs, ${dataRef.current.wallets.length} wallets)`,
-    });
-    if (!ov.allowed) {
-      setSyncStatus('error');
-      setSyncError(ov.entry.reason);
-      setSyncDiagnostics((prev) => ({
-        ...prev,
-        lastAction: 'sync',
-        lastErrorReason: 'oversight',
-        lastErrorMessage: ov.entry.reason,
-        updatedAt: new Date().toISOString(),
-      }));
-      showSnackbar(ov.entry.reason, 'error');
-      return;
+    if (!silent) {
+      const ov = await runOversightCheck({
+        action: 'sync_push',
+        summary: `Sync finance_web_v1 (${dataRef.current.transactions.length} txs, ${dataRef.current.wallets.length} wallets)`,
+      });
+      if (!ov.allowed) {
+        setSyncStatus('error');
+        setSyncError(ov.entry.reason);
+        setSyncDiagnostics((prev) => ({
+          ...prev,
+          lastAction: 'sync',
+          lastErrorReason: 'oversight',
+          lastErrorMessage: ov.entry.reason,
+          updatedAt: new Date().toISOString(),
+        }));
+        showSnackbar(ov.entry.reason, 'error');
+        return;
+      }
     }
 
     if (syncInFlightRef.current) return;
     syncInFlightRef.current = true;
-    setSyncStatus('syncing');
-    setSyncError(null);
+    if (!silent) {
+      setSyncStatus('syncing');
+      setSyncError(null);
+    }
     try {
       const latestRow = await fetchSupabaseSyncRow(authSession, (next) => setAuthSession(next));
+      const latestMeta = getEnvelopeMeta(latestRow);
       lastRemoteRowRef.current = latestRow;
       const plan = evaluateSyncPlan(dataRef.current, latestRow, authSession.user.id, 'sync');
 
@@ -2856,7 +3483,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           parseWarnings: [plan.error, ...plan.warnings].slice(0, 20),
           updatedAt: new Date().toISOString(),
         }));
-        showSnackbar(msg, 'error');
+        if (!silent) showSnackbar(msg, 'error');
         return;
       }
 
@@ -2868,7 +3495,8 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (plan.kind === 'auto_pull') {
         const syncedTime = plan.savedAt || latestRow?.updated_at || new Date().toISOString();
         const envHash = toFinanceWebV1Envelope(plan.cloudState).hash;
-        saveSyncMeta(authSession.user.id, envHash, plan.cloudHash, syncedTime);
+        saveSyncMeta(authSession.user.id, envHash, plan.cloudHash, syncedTime, latestMeta.rev);
+        isApplyingRemoteRef.current = true;
         setData((prev) => ({
           ...prev,
           wallets: plan.cloudState.wallets,
@@ -2879,6 +3507,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           tags: plan.cloudState.tags,
           budgets: plan.cloudState.budgets,
           savingsGoals: plan.cloudState.savingsGoals,
+          tombstones: mergeTombstones(prev.tombstones, plan.cloudState.tombstones),
           demoStatus: plan.cloudState.demoStatus,
           demoCleared: plan.cloudState.demoCleared,
           dismissedDemoIds: plan.cloudState.dismissedDemoIds,
@@ -2898,12 +3527,16 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             syncAccountEmail: authSession.user.email || prev.settings.syncAccountEmail,
           },
         }));
+        window.setTimeout(() => {
+          isApplyingRemoteRef.current = false;
+        }, 250);
         setPendingSyncConflict(null);
         setSyncConflictSheetOpen(false);
         setSyncConflicts([]);
-        setSyncStatus('synced');
+        setSyncStatus(idleLiveStatus());
         setSyncError(null);
-        setSyncDiagnostics({
+        setSyncDiagnostics((prev) => ({
+          ...prev,
           lastPulledCount: plan.pulledCount,
           lastPushedCount: 0,
           lastDemoStrippedCount: plan.demoStrippedCount,
@@ -2912,15 +3545,24 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           lastErrorReason: null,
           lastErrorMessage: null,
           parseWarnings: plan.warnings,
+          lastRevision: latestMeta.rev || prev.lastRevision,
+          lastRemoteDeviceId: latestMeta.deviceId || prev.lastRemoteDeviceId,
           updatedAt: new Date().toISOString(),
-        });
-        showSnackbar(
-          tr(
-            `Sync ပြီးပါပြီ — Cloud မှ ${plan.pulledCount} ခု ဆွဲယူပြီး`,
-            `Synced — pulled ${plan.pulledCount} records from cloud`
-          ),
-          'success'
-        );
+        }));
+        setRemoteUpdateNotice((prev) => ({
+          count: (prev?.count || 0) + 1,
+          at: syncedTime,
+          deviceName: latestMeta.deviceId ? getDeviceName(latestMeta.deviceId) : undefined,
+        }));
+        if (!silent) {
+          showSnackbar(
+            tr(
+              `Sync ပြီးပါပြီ — Cloud မှ ${plan.pulledCount} ခု ဆွဲယူပြီး`,
+              `Synced — pulled ${plan.pulledCount} records from cloud`
+            ),
+            'success'
+          );
+        }
         return;
       }
 
@@ -2928,7 +3570,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const syncedTime = plan.savedAt || latestRow?.updated_at || new Date().toISOString();
         if (plan.kind === 'identical') {
           const envHash = toFinanceWebV1Envelope(plan.localRealState).hash;
-          saveSyncMeta(authSession.user.id, envHash, plan.localHash, syncedTime);
+          saveSyncMeta(authSession.user.id, envHash, plan.localHash, syncedTime, latestMeta.rev);
         }
         setData((prev) => ({
           ...prev,
@@ -2942,9 +3584,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setPendingSyncConflict(null);
         setSyncConflictSheetOpen(false);
         setSyncConflicts([]);
-        setSyncStatus('synced');
+        setSyncStatus(idleLiveStatus());
         setSyncError(null);
-        setSyncDiagnostics({
+        setSyncDiagnostics((prev) => ({
+          ...prev,
           lastPulledCount: 0,
           lastPushedCount: 0,
           lastDemoStrippedCount: plan.demoStrippedCount,
@@ -2953,20 +3596,29 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           lastErrorReason: null,
           lastErrorMessage: null,
           parseWarnings: plan.warnings,
+          lastRevision: latestMeta.rev || prev.lastRevision,
           updatedAt: new Date().toISOString(),
-        });
-        showSnackbar(
-          tr('Cloud နှင့် ဒေတာ တူညီနေပြီးသားပါ။', 'Already up to date (1 single copy).'),
-          'success'
-        );
+        }));
+        if (!silent) {
+          showSnackbar(
+            tr('Cloud နှင့် ဒေတာ တူညီနေပြီးသားပါ။', 'Already up to date (1 single copy).'),
+            'success'
+          );
+        }
         return;
       }
 
       // not_found (first push) or auto_push (cloud empty / only local changed)
       const stateToPush = plan.localRealState;
-      const result = await pushFinanceWebV1(authSession, (next) => setAuthSession(next), stateToPush, latestRow);
+      const result = await pushFinanceWebV1(
+        authSession,
+        (next) => setAuthSession(next),
+        stateToPush,
+        latestRow,
+        { expectedRev: latestMeta.rev }
+      );
       lastRemoteRowRef.current = result.row;
-      saveSyncMeta(authSession.user.id, result.hash, plan.localHash, result.savedAt);
+      saveSyncMeta(authSession.user.id, result.hash, plan.localHash, result.savedAt, result.rev);
 
       setData((prev) => ({
         ...prev,
@@ -2980,9 +3632,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPendingSyncConflict(null);
       setSyncConflictSheetOpen(false);
       setSyncConflicts([]);
-      setSyncStatus('synced');
+      setSyncStatus(idleLiveStatus());
       setSyncError(null);
-      setSyncDiagnostics({
+      setSyncDiagnostics((prev) => ({
+        ...prev,
         lastPulledCount: 0,
         lastPushedCount: result.pushedCount,
         lastDemoStrippedCount: plan.demoStrippedCount,
@@ -2991,15 +3644,19 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         lastErrorReason: null,
         lastErrorMessage: null,
         parseWarnings: plan.kind === 'auto_push' ? plan.warnings : [],
+        lastRevision: result.rev,
         updatedAt: new Date().toISOString(),
-      });
-      showSnackbar(
-        tr(
-          `Sync ပြီးပါပြီ — Cloud သို့ ${result.pushedCount} ခု ပို့ပြီး`,
-          `Synced — pushed ${result.pushedCount} records`
-        ),
-        'success'
-      );
+      }));
+      notifyRemoteBroadcast({ rev: result.rev, mutationId: result.mutationId });
+      if (!silent && !result.skippedUnchanged) {
+        showSnackbar(
+          tr(
+            `Sync ပြီးပါပြီ — Cloud သို့ ${result.pushedCount} ခု ပို့ပြီး`,
+            `Synced — pushed ${result.pushedCount} records`
+          ),
+          'success'
+        );
+      }
     } catch (err) {
       const code = (err as { code?: string } | null)?.code;
       if (code === 'SYNC_CONFLICT') {
@@ -3008,6 +3665,24 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           const freshPlan = evaluateSyncPlan(dataRef.current, freshRow, authSession.user.id, 'push_conflict');
           if (freshPlan.kind === 'conflict') {
             triggerConflictDialog(freshPlan.conflict, 'sync');
+            return;
+          }
+          if (freshPlan.kind === 'auto_push') {
+            // Single safe retry after CAS refetch when only local changed
+            const fm = getEnvelopeMeta(freshRow);
+            const retryRes = await pushFinanceWebV1(
+              authSession,
+              (next) => setAuthSession(next),
+              freshPlan.localRealState,
+              freshRow,
+              { expectedRev: fm.rev }
+            );
+            lastRemoteRowRef.current = retryRes.row;
+            saveSyncMeta(authSession.user.id, retryRes.hash, freshPlan.localHash, retryRes.savedAt, retryRes.rev);
+            setData((prev) => ({ ...prev, syncQueue: [], settings: { ...prev.settings, lastSyncedAt: retryRes.savedAt } }));
+            setSyncStatus(idleLiveStatus());
+            setSyncDiagnostics((prev) => ({ ...prev, lastRevision: retryRes.rev, lastPushedCount: retryRes.pushedCount, updatedAt: new Date().toISOString() }));
+            notifyRemoteBroadcast({ rev: retryRes.rev, mutationId: retryRes.mutationId });
             return;
           }
         } catch {
@@ -3024,11 +3699,11 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         lastErrorMessage: classified.message,
         updatedAt: new Date().toISOString(),
       }));
-      showSnackbar(classified.message, 'error');
+      if (!silent) showSnackbar(classified.message, 'error');
     } finally {
       syncInFlightRef.current = false;
     }
-  }, [authSession, isOnline, lang, runOversightCheck, showSnackbar, tr, triggerConflictDialog]);
+  }, [authSession, idleLiveStatus, isOnline, lang, notifyRemoteBroadcast, runOversightCheck, showSnackbar, tr, triggerConflictDialog]);
 
   const resolvePendingSyncConflict = useCallback(
     async (choice: SyncResolutionChoice): Promise<{ ok: boolean; error?: string }> => {
@@ -3048,144 +3723,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setSyncConflictBusy(true);
       setSyncStatus('syncing');
       try {
-        const currentLocal = dataRef.current;
-        const remotePayload = pendingSyncConflict.remotePayload;
-        const remoteRow = (pendingSyncConflict.remoteRow || lastRemoteRowRef.current) as SupabaseSyncRow | null;
-        const beforeSummary = {
-          txCount: pendingSyncConflict.local.txCount,
-          cloudTxCount: pendingSyncConflict.cloud.txCount,
-          totalBalance: pendingSyncConflict.local.totalBalance,
-        };
-
-        let nextState: AppDataState;
-        let historySummary: string;
-        let addedFromCloud = 0;
-        let demoStripped = pendingSyncConflict.demoStrippedCount;
-
-        if (choice === 'merge') {
-          const built = buildMergedResolutionState(currentLocal, remotePayload);
-          nextState = built.nextState;
-          addedFromCloud = built.addedFromCloudCount;
-          demoStripped = built.demoStrippedCount;
-          historySummary = tr(
-            `Sync ပေါင်းစပ်ပြီး (Merge): စာရင်း ${nextState.transactions.length} ခု (Cloud မှ ${addedFromCloud} ခု ထပ်တိုး၊ ထပ်တူ ${built.duplicateSkippedCount} ခု ကျော်ပြီး)`,
-            `Sync resolved (Merge): ${nextState.transactions.length} txs (+${addedFromCloud} from cloud, ${built.duplicateSkippedCount} duplicates skipped)`
-          );
-        } else if (choice === 'cloud') {
-          const built = buildCloudReplacedState(currentLocal, remotePayload);
-          nextState = built.nextState;
-          addedFromCloud = nextState.transactions.length;
-          demoStripped = built.demoStrippedCount;
-          historySummary = tr(
-            `Sync Cloud ကယူပြီး (Use cloud): စာရင်း ${beforeSummary.txCount} → ${nextState.transactions.length} ခု`,
-            `Sync resolved (Use cloud): replaced local (${beforeSummary.txCount} txs) with cloud (${nextState.transactions.length} txs)`
-          );
-        } else {
-          // Keep this device -> push clean local real data (all demo variants stripped) over the single finance_web_v1 cloud record
-          const strippedLocal = stripDemoFromState(currentLocal);
-          nextState = strippedLocal.next;
-          demoStripped = strippedLocal.removedCount;
-          historySummary = tr(
-            `Sync ဒီဖုန်းကဟာ ထားပြီး (Keep device): Cloud (${beforeSummary.cloudTxCount} ခု) → ဒီဖုန်း (${nextState.transactions.length} ခု)`,
-            `Sync resolved (Keep this device): replaced cloud (${beforeSummary.cloudTxCount} txs) with local (${nextState.transactions.length} txs)`
-          );
-        }
-
-        // Write result to the SAME single finance_web_v1 record!
-        const pushRes = await pushFinanceWebV1(
-          authSession,
-          (next) => setAuthSession(next),
-          nextState,
-          remoteRow
-        );
-        lastRemoteRowRef.current = pushRes.row;
-        const nextContentHash = computeCanonicalContentHash(nextState);
-        saveSyncMeta(authSession.user.id, pushRes.hash, nextContentHash, pushRes.savedAt);
-
-        const afterSummary = {
-          choice,
-          txCount: nextState.transactions.length,
-          walletCount: nextState.wallets.length,
-          pushedCount: pushRes.pushedCount,
-          addedFromCloud,
-        };
-
-        setData((prev) => {
-          const meta = appendHistory(
-            prev,
-            'settings',
-            'sync_conflict',
-            'import',
-            historySummary,
-            beforeSummary,
-            afterSummary
-          );
-          return {
-            ...prev,
-            wallets: nextState.wallets,
-            transactions: nextState.transactions,
-            debts: nextState.debts,
-            recurringRules: nextState.recurringRules,
-            categories: nextState.categories,
-            tags: nextState.tags,
-            budgets: nextState.budgets,
-            savingsGoals: nextState.savingsGoals,
-            demoStatus: nextState.demoStatus,
-            demoCleared: nextState.demoCleared,
-            dismissedDemoIds: nextState.dismissedDemoIds,
-            dismissedDemoSignatures: nextState.dismissedDemoSignatures,
-            history: meta.history,
-            syncQueue: [],
-            settings: {
-              ...prev.settings,
-              profileName: nextState.settings.profileName ?? prev.settings.profileName,
-              avatarType: nextState.settings.avatarType ?? prev.settings.avatarType,
-              avatarIcon: nextState.settings.avatarIcon ?? prev.settings.avatarIcon,
-              avatarAnimatedId: nextState.settings.avatarAnimatedId ?? prev.settings.avatarAnimatedId,
-              avatarColor: nextState.settings.avatarColor ?? prev.settings.avatarColor,
-              avatarPhotoDataUrl: nextState.settings.avatarPhotoDataUrl ?? prev.settings.avatarPhotoDataUrl,
-              themeId: nextState.settings.themeId ?? prev.settings.themeId,
-              appIconId: nextState.settings.appIconId ?? prev.settings.appIconId,
-              lastSyncedAt: pushRes.savedAt,
-              syncAccountEmail: authSession.user.email || prev.settings.syncAccountEmail,
-            },
-          };
-        });
-
-        setPendingSyncConflict(null);
-        setSyncConflictSheetOpen(false);
-        setSyncConflicts([]);
-        setSyncStatus('synced');
-        setSyncError(null);
-        setSyncDiagnostics({
-          lastPulledCount: choice === 'local' ? 0 : addedFromCloud,
-          lastPushedCount: choice === 'cloud' && pushRes.skippedUnchanged ? 0 : pushRes.pushedCount,
-          lastDemoStrippedCount: demoStripped,
-          lastAction: 'sync',
-          lastEnvelopeVariant: pendingSyncConflict.envelopeVariant || 'finance_web_v1_v2',
-          lastErrorReason: null,
-          lastErrorMessage: null,
-          parseWarnings: pendingSyncConflict.parseWarnings,
-          updatedAt: new Date().toISOString(),
-        });
-
-        const successToast =
-          choice === 'merge'
-            ? tr(
-                `ပေါင်းစပ်ပြီး — စာရင်း ${nextState.transactions.length} ခု (Cloud မှ +${addedFromCloud})`,
-                `Merged — ${nextState.transactions.length} txs (+${addedFromCloud} from cloud)`
-              )
-            : choice === 'cloud'
-            ? tr(
-                `Cloud ကယူပြီး — စာရင်း ${nextState.transactions.length} ခု`,
-                `Replaced with cloud — ${nextState.transactions.length} txs`
-              )
-            : tr(
-                `ဒီဖုန်းကဟာ Cloud သို့ ပို့ပြီး — စာရင်း ${nextState.transactions.length} ခု`,
-                `Kept this device — pushed ${nextState.transactions.length} txs`
-              );
-        showSnackbar(successToast, 'success');
-        return { ok: true };
+        return await applyConflictChoiceInternal(pendingSyncConflict, choice, { autoAppliedByAi: false });
       } catch (err) {
         const classified = classifySyncError(err, lang);
         setSyncStatus(classified.reason === 'conflict' ? 'conflict' : 'error');
@@ -3197,8 +3735,176 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         syncInFlightRef.current = false;
       }
     },
-    [appendHistory, authSession, isOnline, lang, pendingSyncConflict, showSnackbar, syncConflictBusy, tr]
+    [applyConflictChoiceInternal, authSession, isOnline, lang, pendingSyncConflict, showSnackbar, syncConflictBusy, tr]
   );
+
+  // --- LIVE REALTIME (WebSocket postgres_changes + broadcast + presence) ---
+  useEffect(() => {
+    if (!authSession || !isOnline) {
+      realtimeClientRef.current?.disconnect();
+      realtimeClientRef.current = null;
+      realtimeConnectedRef.current = false;
+      if (!isOnline) {
+        setSyncDiagnostics((prev) => ({ ...prev, mode: 'offline', realtimeStatus: 'disconnected' }));
+      }
+      return;
+    }
+
+    const devId = getDeviceId();
+    const devName = getDeviceName(devId);
+    const client = new SupabaseRealtimeClient(authSession, devId, devName, {
+      onStatus: (status) => {
+        const connected = status === 'connected';
+        realtimeConnectedRef.current = connected;
+        setSyncDiagnostics((prev) => ({
+          ...prev,
+          realtimeStatus: status,
+          mode: connected ? 'realtime' : 'polling',
+        }));
+        setSyncStatus((prev) => {
+          if (prev === 'syncing' || prev === 'conflict' || prev === 'error') return prev;
+          return connected ? 'live' : 'polling';
+        });
+      },
+      onRemoteChange: (payload) => {
+        if (payload.deviceId && payload.deviceId === devId) return;
+        if (payload.mutationId && isLocalMutationId(payload.mutationId)) return;
+        if (lastRealtimePullTimerRef.current) clearTimeout(lastRealtimePullTimerRef.current);
+        lastRealtimePullTimerRef.current = setTimeout(() => {
+          if (pendingSyncConflict || syncInFlightRef.current) return;
+          void pullCloudBackup(authSession, 'realtime', { silent: true });
+        }, 250);
+      },
+      onPresenceChange: (devices) => {
+        setSyncDiagnostics((prev) => ({
+          ...prev,
+          onlineDevices: devices,
+        }));
+      },
+    });
+    realtimeClientRef.current = client;
+    client.connect();
+
+    return () => {
+      if (lastRealtimePullTimerRef.current) {
+        clearTimeout(lastRealtimePullTimerRef.current);
+        lastRealtimePullTimerRef.current = null;
+      }
+      client.disconnect();
+      if (realtimeClientRef.current === client) {
+        realtimeClientRef.current = null;
+        realtimeConnectedRef.current = false;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authSession?.user.id, authSession?.access_token, isOnline]);
+
+  // --- FALLBACK POLLING (every 8s while visible) + FOCUS / VISIBILITY / ONLINE RESYNC ---
+  useEffect(() => {
+    if (!authSession || !isOnline) return;
+
+    const triggerSilentSync = (reason: SyncConflictTrigger) => {
+      if (syncInFlightRef.current || pendingSyncConflict) return;
+      if (dataRef.current.syncQueue.length > 0) {
+        void syncNow({ silent: true });
+      } else {
+        void pullCloudBackup(authSession, reason, { silent: true });
+      }
+    };
+
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        triggerSilentSync('poll');
+      }
+    }, 8000);
+
+    const onFocus = () => triggerSilentSync('poll');
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') triggerSilentSync('poll');
+    };
+    const onOnline = () => triggerSilentSync('poll');
+
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.clearInterval(pollTimer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [authSession, isOnline, pendingSyncConflict, pullCloudBackup, syncNow]);
+
+  // --- DEBOUNCED AUTO-PUSH (1.2s) + OFFLINE OUTBOX FLUSH ON RECONNECT ---
+  useEffect(() => {
+    if (!authSession || !isOnline || pendingSyncConflict || isApplyingRemoteRef.current) return;
+    if (data.syncQueue.length === 0) return;
+
+    if (lastDebouncedPushTimerRef.current) {
+      clearTimeout(lastDebouncedPushTimerRef.current);
+    }
+    lastDebouncedPushTimerRef.current = setTimeout(() => {
+      if (!syncInFlightRef.current && dataRef.current.syncQueue.length > 0) {
+        void syncNow({ silent: true });
+      }
+    }, 1200);
+
+    return () => {
+      if (lastDebouncedPushTimerRef.current) {
+        clearTimeout(lastDebouncedPushTimerRef.current);
+      }
+    };
+  }, [authSession, data.syncQueue.length, isOnline, pendingSyncConflict, syncNow]);
+
+  // --- SAME-BROWSER TAB SYNC (BroadcastChannel + storage event) ---
+  useEffect(() => {
+    const devId = getDeviceId();
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        bc = new BroadcastChannel(SAME_BROWSER_SYNC_CHANNEL);
+        broadcastChannelRef.current = bc;
+        bc.onmessage = (ev) => {
+          const msg = ev.data as { type?: string; deviceId?: string; mutationId?: string } | null;
+          if (!msg || msg.type !== 'ngwe_sync_updated') return;
+          if (msg.mutationId && isLocalMutationId(msg.mutationId)) return;
+          if (authSession && isOnline && !syncInFlightRef.current && !pendingSyncConflict) {
+            void pullCloudBackup(authSession, 'realtime', { silent: true });
+          }
+        };
+      } catch {
+        bc = null;
+      }
+    }
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== STORAGE_KEY || !e.newValue || isApplyingRemoteRef.current) return;
+      try {
+        const next = JSON.parse(e.newValue) as AppDataState;
+        if (!next || !Array.isArray(next.wallets) || !Array.isArray(next.transactions)) return;
+        isApplyingRemoteRef.current = true;
+        setData(next);
+        setRemoteUpdateNotice((prev) => ({
+          count: (prev?.count || 0) + 1,
+          at: new Date().toISOString(),
+          deviceName: getDeviceName(devId),
+        }));
+        window.setTimeout(() => {
+          isApplyingRemoteRef.current = false;
+        }, 250);
+      } catch {
+        // ignore invalid storage payload
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      if (bc) {
+        bc.close();
+        if (broadcastChannelRef.current === bc) broadcastChannelRef.current = null;
+      }
+    };
+  }, [authSession, isOnline, pendingSyncConflict, pullCloudBackup]);
 
   const resolveSyncConflict = useCallback(
     (conflict: SyncConflict, choice: 'local' | 'remote') => {
@@ -3389,6 +4095,8 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     syncNow,
     pullCloudBackup,
     resolveSyncConflict,
+    remoteUpdateNotice,
+    dismissRemoteUpdateNotice,
     buildNovaRawSnapshot,
   };
 

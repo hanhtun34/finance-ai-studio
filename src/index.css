@@ -1154,10 +1154,34 @@ nav[data-bottom-nav] {
   padding-bottom: var(--safe-b);
 }
 
-/* Ensure main content bottom padding clears nav + action bar + Nova button on mobile */
+/* Theme-aware gradient scrim behind desktop bottom floating bar so scrolled amounts stay clean */
+.desktop-action-scrim {
+  background: linear-gradient(
+    to top,
+    var(--bg-canvas) 0%,
+    color-mix(in srgb, var(--bg-canvas) 82%, transparent) 55%,
+    transparent 100%
+  );
+}
+
+/* Minimum 12px font-size floor so Myanmar upper/lower vowel marks stay legible across the app */
+.text-\[10px\],
+.text-\[10\.5px\],
+.text-\[11px\],
+.text-\[11\.5px\] {
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* Ensure main content bottom padding clears nav + action bar + Nova button on mobile and desktop */
 @media (max-width: 1023px) {
   .app-main-content {
-    padding-bottom: calc(var(--bottom-nav-h) + var(--action-bar-h) + var(--safe-b) + 68px) !important;
+    padding-bottom: calc(var(--bottom-nav-h) + var(--action-bar-h) + var(--safe-b) + 84px) !important;
+  }
+}
+@media (min-width: 1024px) {
+  .app-main-content {
+    padding-bottom: 9rem !important;
   }
 }
 

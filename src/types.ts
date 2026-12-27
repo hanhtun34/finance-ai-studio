@@ -10,6 +10,8 @@ export interface Wallet {
   isDefault?: boolean;
   demoOpeningApplied?: boolean;
   createdAt: string;
+  updatedAt?: string;
+  rev?: number;
 }
 
 export interface Category {
@@ -111,6 +113,8 @@ export interface RecurringRule {
   lastPostedDate?: string;
   isDemo?: boolean;
   createdAt: string;
+  updatedAt?: string;
+  rev?: number;
 }
 
 export interface DebtPayment {
@@ -215,7 +219,17 @@ export interface SyncQueueItem {
   entityType: string;
   action: string;
   entityId: string;
+  mutationId?: string;
+  rev?: number;
 }
+
+export interface SyncTombstoneEntry {
+  deletedAt: string;
+  rev?: number;
+  deviceId?: string;
+}
+
+export type SyncTombstones = Record<string, SyncTombstoneEntry>;
 
 export interface NetWorthPoint {
   month: string; // YYYY-MM
@@ -338,6 +352,7 @@ export interface AppDataState {
   settings: AppSettings;
   templates?: TransactionTemplate[];
   entryMemory?: EntryMemory;
+  tombstones?: SyncTombstones;
   demoStatus?: 'none' | 'loaded' | 'cleared';
   demoCleared?: boolean;
   dismissedDemoIds?: string[];
@@ -416,11 +431,78 @@ export interface SyncConflict {
   remote: Record<string, unknown> | null;
 }
 
-export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'offline' | 'error' | 'conflict';
+export type SyncStatus =
+  | 'idle'
+  | 'syncing'
+  | 'synced'
+  | 'live'
+  | 'polling'
+  | 'offline'
+  | 'error'
+  | 'conflict';
 
 export type SyncResolutionChoice = 'merge' | 'cloud' | 'local';
 
-export type SyncConflictTrigger = 'login' | 'pull' | 'sync' | 'push_conflict';
+export type SyncConflictTrigger = 'login' | 'pull' | 'sync' | 'push_conflict' | 'realtime' | 'poll';
+
+export type AiConflictAction = 'merge' | 'use_cloud' | 'keep_device';
+
+export interface AiConflictDecision {
+  decision: AiConflictAction;
+  confidence: number; // 0..1
+  reason_my: string;
+  reason_en: string;
+  source: 'ai' | 'fallback';
+  autoApplied?: boolean;
+  decidedAt: string;
+  model?: string;
+  keyMask?: string;
+  errorNote?: string;
+}
+
+export interface SyncConflictSideStats {
+  deviceId: string | null;
+  rev: number;
+  lastModified: string | null;
+  counts: {
+    wallets: number;
+    transactions: number;
+    debts: number;
+    recurringRules: number;
+    budgets: number;
+    savingsGoals: number;
+    categories: number;
+    tags: number;
+    templates: number;
+    tombstones: number;
+  };
+  walletTotalKs: number;
+  walletBalances: Array<{ id: string; name: string; balanceKs: number }>;
+  addedCount: number;
+  editedCount: number;
+  deletedCount: number;
+}
+
+export interface SyncConflictOverlapItem {
+  collection: string;
+  id: string;
+  localUpdatedAt: string | null;
+  cloudUpdatedAt: string | null;
+  changedFields: string[];
+  localAmountKs?: number;
+  cloudAmountKs?: number;
+}
+
+export interface SyncConflictSummaryPayload {
+  local: SyncConflictSideStats;
+  cloud: SyncConflictSideStats;
+  overlappingCount: number;
+  overlappingItems: SyncConflictOverlapItem[];
+  localEmptyOrDemoOnly: boolean;
+  cloudEmptyOrDemoOnly: boolean;
+  localIsSupersetOfCloud: boolean;
+  cloudIsSupersetOfLocal: boolean;
+}
 
 export interface SyncWalletPreview {
   id: string;
@@ -437,6 +519,8 @@ export interface SyncSidePreview {
   totalBalance: number;
   walletBalances: SyncWalletPreview[];
   lastModified: string | null;
+  deviceId?: string | null;
+  rev?: number;
   addedFromCloudCount?: number;
   duplicateSkippedCount?: number;
 }
@@ -455,6 +539,14 @@ export interface PendingSyncConflict {
   merged: SyncSidePreview;
   remoteRow: unknown;
   remotePayload: Record<string, unknown>;
+  localRev?: number;
+  remoteRev?: number;
+  localDeviceId?: string;
+  remoteDeviceId?: string | null;
+  overlappingIds?: string[];
+  conflictSummary?: SyncConflictSummaryPayload;
+  aiStatus?: 'idle' | 'deciding' | 'done' | 'fallback';
+  aiDecision?: AiConflictDecision | null;
 }
 
 export type SyncErrorReason =
@@ -464,18 +556,27 @@ export type SyncErrorReason =
   | 'format'
   | 'oversight'
   | 'conflict'
+  | 'config'
   | 'unknown';
 
 export interface SyncDiagnostics {
   lastPulledCount: number;
   lastPushedCount: number;
   lastDemoStrippedCount: number;
-  lastAction: 'pull' | 'push' | 'sync' | null;
+  lastAction: 'pull' | 'push' | 'sync' | 'realtime' | 'poll' | null;
   lastEnvelopeVariant: string | null;
   lastErrorReason: SyncErrorReason | null;
   lastErrorMessage: string | null;
   parseWarnings: string[];
   updatedAt: string | null;
+  mode?: 'realtime' | 'polling' | 'offline' | 'idle';
+  realtimeStatus?: 'connected' | 'connecting' | 'disconnected' | 'unavailable';
+  lastRevision?: number;
+  lastRemoteDeviceId?: string | null;
+  onlineDevices?: Array<{ deviceId: string; deviceName?: string; lastSeen: string }>;
+  lastAiDecision?: AiConflictDecision | null;
+  configMissing?: boolean;
+  configMissingDetail?: string | null;
 }
 
 

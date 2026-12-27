@@ -53,6 +53,7 @@ export const HomeView: React.FC<{
 
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDemoDeleteOpen, setConfirmDemoDeleteOpen] = useState(false);
+  const [expandedWalletId, setExpandedWalletId] = useState<string | null>(null);
   const currency = lang === 'en' ? 'Ks' : 'ကျပ်';
 
   const fmtMoney = (n: number) => formatMoney(n, lang);
@@ -123,10 +124,10 @@ export const HomeView: React.FC<{
             roundedClass="rounded-xl"
           />
           <div className="min-w-0">
-            <div className="text-[11px] text-[#9BB0C9] leading-tight">
+            <div className="text-xs text-[#B4C6DC] leading-tight">
               {lang === 'en' ? 'Welcome back' : 'မင်္ဂလာပါ'}
             </div>
-            <div className="text-sm font-bold text-[#E8EFF8] truncate">{profileName}</div>
+            <div className="text-sm font-bold text-[#F1F5F9] truncate">{profileName}</div>
           </div>
         </div>
         <MSym name="chevron_right" size={18} className="text-slate-400 shrink-0" />
@@ -204,7 +205,7 @@ export const HomeView: React.FC<{
 
             <div className="mt-3.5 grid grid-cols-2 gap-2.5">
               <div className="rounded-2xl bg-[#0B1426]/80 px-3 py-2.5 min-w-0">
-                <div className="flex items-center gap-1 text-[11px] text-[#9BB0C9]">
+                <div className="flex items-center gap-1 text-xs text-[#B4C6DC]">
                   <MSym name="south_west" size={14} className="text-emerald-400 shrink-0" />
                   <span className="truncate">{getText(lang, 'periodIncome')}</span>
                 </div>
@@ -213,7 +214,7 @@ export const HomeView: React.FC<{
                 </div>
               </div>
               <div className="rounded-2xl bg-[#0B1426]/80 px-3 py-2.5 min-w-0">
-                <div className="flex items-center gap-1 text-[11px] text-[#9BB0C9]">
+                <div className="flex items-center gap-1 text-xs text-[#B4C6DC]">
                   <MSym name="north_east" size={14} className="text-rose-400 shrink-0" />
                   <span className="truncate">{getText(lang, 'periodExpense')}</span>
                 </div>
@@ -223,7 +224,7 @@ export const HomeView: React.FC<{
               </div>
             </div>
 
-            <div className="mt-3 pt-2.5 border-t border-slate-400/12 flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs text-[#9BB0C9]">
+            <div className="mt-3 pt-2.5 border-t border-slate-400/14 flex flex-wrap items-center justify-between gap-2 text-xs text-[#B4C6DC]">
               <span>
                 {getText(lang, 'netWorth')}:{' '}
                 <strong className={`tabular-nums ${getAmountToneClass(netWorth, 'text-emerald-400', 'text-[#CBD5E1]')}`}>
@@ -251,29 +252,85 @@ export const HomeView: React.FC<{
                 {getText(lang, 'manage')} <MSym name="chevron_right" size={16} />
               </button>
             </div>
-            {data.wallets.filter((w) => (walletBalances[w.id] ?? 0) < 0).map((w) => (<div key={'neg-' + w.id} role="alert" className="mb-2.5 rounded-2xl border border-amber-400/40 bg-amber-400/10 px-3 py-2.5 text-xs font-semibold text-amber-200">⚠ {w.name} လက်ကျန် အနှုတ်ဖြစ်နေပါသည် ({fmtMoney(walletBalances[w.id] ?? 0)}) — ကနဦးလက်ကျန် သို့မဟုတ် မှတ်တမ်းများ စစ်ဆေးပါ</div>))}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-              {data.wallets.map((w) => {
-                const bal = walletBalances[w.id] ?? 0; const openingBal = w.openingBalance || 0; const netBal = bal - openingBal;
-                return (
-                <button
-                  key={w.id}
-                  type="button"
-                  onClick={() => onNavigate('settings', 'wallets')}
-                  className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 px-3 py-3 text-left transition-colors min-w-0"
+            {data.wallets
+              .filter((w) => (walletBalances[w.id] ?? 0) < 0)
+              .map((w) => (
+                <div
+                  key={'neg-' + w.id}
+                  role="alert"
+                  className="mb-2.5 rounded-2xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs font-semibold text-amber-200 leading-relaxed"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <WalletIconChip wallet={w} sizeClass="h-10 w-10" roundedClass="rounded-2xl" iconSize={22} filled />
-                    <span className="text-xs font-medium text-[#CBD5E1] truncate">{w.name}</span>
-                  </div>
-                  <div className={`mt-2 text-sm font-bold tabular-nums truncate ${getAmountToneClass(bal, 'text-emerald-400', 'text-[#CBD5E1]')}`}>
-                    {fmtMoney(bal)}
+                  ⚠ {w.name} {lang === 'en' ? 'balance is negative' : 'လက်ကျန် အနှုတ်ဖြစ်နေပါသည်'} ({fmtMoney(walletBalances[w.id] ?? 0)}) — {lang === 'en' ? 'Check opening balance or entries' : 'ကနဦးလက်ကျန် သို့မဟုတ် မှတ်တမ်းများ စစ်ဆေးပါ'}
                 </div>
-                <div className="mt-1 text-[11px] leading-snug text-[#CBD5E1] tabular-nums">ကနဦး {fmtMoney(openingBal)} {netBal >= 0 ? '+' : '−'} အသားတင် {fmtMoney(Math.abs(netBal))} = လက်ရှိ {fmtMoney(bal)} ✓</div>
-                {bal < 0 && <div className="mt-1 text-[11px] font-bold text-amber-300">⚠ လက်ကျန် အနှုတ်</div>}
-                <div>
+              ))}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 items-stretch">
+              {data.wallets.map((w) => {
+                const bal = walletBalances[w.id] ?? 0;
+                const openingBal = w.openingBalance || 0;
+                const netBal = bal - openingBal;
+                const isExpanded = expandedWalletId === w.id;
+                return (
+                  <div
+                    key={w.id}
+                    className="rounded-2xl bg-[#0F1A2E] border border-slate-400/14 hover:border-cyan-400/35 px-3 py-3 text-left transition-colors min-w-0 h-full flex flex-col justify-start"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('settings', 'wallets')}
+                      className="w-full text-left min-w-0"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <WalletIconChip wallet={w} sizeClass="h-9 w-9" roundedClass="rounded-xl" iconSize={20} filled />
+                        <span className="text-[13px] font-semibold text-[#E8EFF8] truncate">{w.name}</span>
+                      </div>
+                      <div className={`mt-2 text-sm font-bold tabular-nums whitespace-nowrap overflow-hidden text-ellipsis ${getAmountToneClass(bal, 'text-emerald-400', 'text-[#E2E8F0]')}`}>
+                        {fmtMoney(bal)}
+                      </div>
+                    </button>
+                    <div className="mt-auto pt-2.5">
+                      <div className="pt-2 border-t border-slate-400/12 flex items-center justify-between gap-1.5 min-w-0">
+                        {bal < 0 ? (
+                          <span className="text-xs font-semibold text-amber-300 whitespace-nowrap">
+                            ⚠ {lang === 'en' ? 'Negative' : 'အနှုတ်'}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-emerald-300/90 inline-flex items-center gap-1 whitespace-nowrap">
+                            <span aria-hidden="true">✓</span> {lang === 'en' ? 'Matched' : 'ကိုက်ညီ'}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpandedWalletId(isExpanded ? null : w.id);
+                          }}
+                          aria-expanded={isExpanded}
+                          aria-label={lang === 'en' ? `Calculation details for ${w.name}` : `${w.name} တွက်ချက်မှု အသေးစိတ်`}
+                          className="text-xs font-medium text-[#C5D5E8] hover:text-cyan-200 inline-flex items-center gap-0.5 whitespace-nowrap shrink-0"
+                        >
+                          <span>{lang === 'en' ? 'Calc' : 'တွက်ချက်မှု'}</span>
+                          <MSym name={isExpanded ? 'expand_less' : 'expand_more'} size={15} />
+                        </button>
+                      </div>
+                      {isExpanded && (
+                        <div className="mt-2 pt-2 border-t border-slate-400/12 text-xs leading-relaxed text-[#D1DEEE] tabular-nums space-y-0.5">
+                          <div>
+                            {lang === 'en' ? 'Opening' : 'ကနဦး'}: <span className="text-[#F1F5F9]">{fmtMoney(openingBal)}</span>
+                          </div>
+                          <div>
+                            {lang === 'en' ? 'Net' : 'အသားတင်'}:{' '}
+                            <span className={netBal >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                              {netBal >= 0 ? '+' : '−'}{fmtMoney(Math.abs(netBal))}
+                            </span>
+                          </div>
+                          <div className="font-semibold text-[#F1F5F9] inline-flex items-center gap-1 whitespace-nowrap">
+                            <span>= {lang === 'en' ? 'Now' : 'လက်ရှိ'} {fmtMoney(bal)}</span>
+                            <span className="text-emerald-400" aria-hidden="true">✓</span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </button>
                 );
               })}
             </div>
@@ -288,7 +345,7 @@ export const HomeView: React.FC<{
                 className="m3-state-layer min-h-[52px] px-1 rounded-2xl bg-[#0F1A2E] border border-cyan-400/25 hover:border-cyan-400/50 flex flex-col items-center justify-center gap-0.5 text-cyan-200"
               >
                 <MSym name="bolt" size={18} filled />
-                <span className="text-[10.5px] font-semibold leading-tight truncate max-w-full">
+                <span className="text-xs font-semibold leading-tight truncate max-w-full">
                   {lang === 'en' ? 'Quick' : 'အမြန်'}
                 </span>
               </button>
@@ -299,31 +356,31 @@ export const HomeView: React.FC<{
                   else onOpenQuickAdd();
                 }}
                 disabled={!lastTransaction}
-                className="m3-state-layer min-h-[52px] px-1 rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 disabled:opacity-45 flex flex-col items-center justify-center gap-0.5 text-[#CBD5E1]"
+                className="m3-state-layer min-h-[54px] px-1 rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 disabled:opacity-45 flex flex-col items-center justify-center gap-0.5 text-[#D1DEEE]"
               >
                 <MSym name="replay" size={18} />
-                <span className="text-[10.5px] font-medium leading-tight truncate max-w-full">
+                <span className="text-xs font-medium leading-tight truncate max-w-full">
                   {lang === 'en' ? 'Repeat' : 'ထပ်ထည့်'}
                 </span>
               </button>
               <button
                 type="button"
                 onClick={onOpenBulkAdd}
-                className="m3-state-layer min-h-[52px] px-1 rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 flex flex-col items-center justify-center gap-0.5 text-[#CBD5E1]"
+                className="m3-state-layer min-h-[54px] px-1 rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 flex flex-col items-center justify-center gap-0.5 text-[#D1DEEE]"
               >
                 <MSym name="playlist_add" size={19} />
-                <span className="text-[10.5px] font-medium leading-tight truncate max-w-full">
+                <span className="text-xs font-medium leading-tight truncate max-w-full">
                   {lang === 'en' ? 'Bulk' : 'စုပြုံ'}
                 </span>
               </button>
               <button
                 type="button"
                 onClick={onOpenTemplates}
-                className="m3-state-layer min-h-[52px] px-1 rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 flex flex-col items-center justify-center gap-0.5 text-[#CBD5E1]"
+                className="m3-state-layer min-h-[54px] px-1 rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 flex flex-col items-center justify-center gap-0.5 text-[#D1DEEE]"
               >
                 <MSym name="bookmarks" size={17} />
-                <span className="text-[10.5px] font-medium leading-tight truncate max-w-full">
-                  {lang === 'en' ? 'Templates' : 'Template'}
+                <span className="text-xs font-medium leading-tight truncate max-w-full">
+                  {lang === 'en' ? 'Templates' : 'ပုံစံတူ'}
                 </span>
               </button>
             </div>
@@ -343,7 +400,7 @@ export const HomeView: React.FC<{
                       key={tpl.id}
                       type="button"
                       onClick={() => onOpenQuickAdd({ template: tpl })}
-                      className={`min-h-[32px] px-2.5 rounded-full border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${accent}`}
+                      className={`min-h-[34px] px-2.5 rounded-full border text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${accent}`}
                     >
                       <MSym name="bolt" size={13} filled />
                       <span>{tpl.name}</span>
@@ -374,7 +431,7 @@ export const HomeView: React.FC<{
                     {getText(lang, 'demoBannerTitle')}{' '}
                     <span className="tabular-nums text-xs text-amber-300/90">({demoItemCount})</span>
                   </div>
-                  <div className="text-[11px] text-amber-200/80 mt-0.5 leading-snug">
+                  <div className="text-xs text-amber-200/90 mt-0.5 leading-snug">
                     {getText(lang, 'demoBannerDesc')}
                   </div>
                 </div>
@@ -434,9 +491,15 @@ export const HomeView: React.FC<{
                   <MSym name="account_balance_wallet" size={22} filled />
                 </div>
                 <div className="mt-2.5 min-w-0">
-                  <div className="text-xs text-[#9BB0C9] truncate">{getText(lang, 'debtsShort')}</div>
-                  <div className="text-xs font-semibold text-[#E8EFF8] tabular-nums mt-0.5 truncate">
-                    {Math.round(totalReceivable) > 0 ? `+${formatNumber(totalReceivable)}` : '0'} / {Math.round(totalPayable) > 0 ? `-${formatNumber(totalPayable)}` : '0'}
+                  <div className="text-xs text-[#B4C6DC] truncate">{getText(lang, 'debtsShort')}</div>
+                  <div className="text-xs font-semibold tabular-nums mt-0.5 leading-snug flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-1.5">
+                    <span className="text-emerald-300 whitespace-nowrap">
+                      {Math.round(totalReceivable) > 0 ? `+${formatNumber(totalReceivable)}` : '0'} {currency}
+                    </span>
+                    <span className="hidden sm:inline text-[#8DA2BE]" aria-hidden="true">/</span>
+                    <span className="text-rose-300 whitespace-nowrap">
+                      {Math.round(totalPayable) > 0 ? `-${formatNumber(totalPayable)}` : '0'} {currency}
+                    </span>
                   </div>
                 </div>
               </button>

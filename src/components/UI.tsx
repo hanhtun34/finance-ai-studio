@@ -218,7 +218,7 @@ export const FieldPickerButton: React.FC<{
             </div>
           ))}
         <div className="min-w-0">
-          <div className="text-[11px] text-[#9BB0C9]">{label}</div>
+          <div className="text-xs text-[#B4C6DC]">{label}</div>
           <div className={`text-sm font-medium truncate ${valueText ? 'text-[#E8EFF8]' : 'text-[#6C82A0]'}`}>
             {valueText || placeholder || (lang === 'en' ? 'Tap to select' : 'ရွေးချယ်ရန် နှိပ်ပါ')}
           </div>

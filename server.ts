@@ -726,6 +726,182 @@ Suggest 0 to 3 relevant quick actions as structured JSON.`;
     }
   });
 
+  // 4. AI Sync Conflict Advisor (strictly compact metadata summary ONLY — zero API keys, PIN, hidden notes, attachments, or full notes!)
+  app.post('/api/gemini/resolve-sync-conflict', async (req: Request, res: Response) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const { summary, language, customApiKey } = req.body ?? {};
+      if (!summary || typeof summary !== 'object' || Array.isArray(summary)) {
+        res.status(400).json({ error: 'Conflict summary object is required.' });
+        return;
+      }
+
+      const raw = summary as Record<string, unknown>;
+      const pickSide = (side: unknown) => {
+        const s = side && typeof side === 'object' && !Array.isArray(side) ? (side as Record<string, unknown>) : {};
+        const c = s.counts && typeof s.counts === 'object' && !Array.isArray(s.counts) ? (s.counts as Record<string, unknown>) : {};
+        const wbs = Array.isArray(s.walletBalances) ? s.walletBalances.slice(0, 12) : [];
+        return {
+          deviceId: typeof s.deviceId === 'string' ? s.deviceId.slice(0, 64) : null,
+          rev: Number.isFinite(Number(s.rev)) ? Math.max(0, Math.round(Number(s.rev))) : 0,
+          lastModified: typeof s.lastModified === 'string' ? s.lastModified.slice(0, 40) : null,
+          counts: {
+            wallets: Number(c.wallets) || 0,
+            transactions: Number(c.transactions) || 0,
+            debts: Number(c.debts) || 0,
+            recurringRules: Number(c.recurringRules) || 0,
+            budgets: Number(c.budgets) || 0,
+            savingsGoals: Number(c.savingsGoals) || 0,
+            categories: Number(c.categories) || 0,
+            tags: Number(c.tags) || 0,
+            templates: Number(c.templates) || 0,
+            tombstones: Number(c.tombstones) || 0,
+          },
+          walletTotalKs: Number(s.walletTotalKs) || 0,
+          walletBalances: wbs.map((wb) => {
+            const w = wb && typeof wb === 'object' ? (wb as Record<string, unknown>) : {};
+            return {
+              id: typeof w.id === 'string' ? w.id.slice(0, 40) : '',
+              name: typeof w.name === 'string' ? w.name.slice(0, 40) : '',
+              balanceKs: Number(w.balanceKs) || 0,
+            };
+          }),
+          addedCount: Number(s.addedCount) || 0,
+          editedCount: Number(s.editedCount) || 0,
+          deletedCount: Number(s.deletedCount) || 0,
+        };
+      };
+
+      const rawOverlaps = Array.isArray(raw.overlappingItems) ? raw.overlappingItems.slice(0, 20) : [];
+      const sanitizedSummary = {
+        local: pickSide(raw.local),
+        cloud: pickSide(raw.cloud),
+        overlappingCount: Number(raw.overlappingCount) || rawOverlaps.length,
+        overlappingItems: rawOverlaps.map((item) => {
+          const it = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+          return {
+            collection: typeof it.collection === 'string' ? it.collection.slice(0, 30) : 'transactions',
+            id: typeof it.id === 'string' ? it.id.slice(0, 64) : '',
+            localUpdatedAt: typeof it.localUpdatedAt === 'string' ? it.localUpdatedAt.slice(0, 40) : null,
+            cloudUpdatedAt: typeof it.cloudUpdatedAt === 'string' ? it.cloudUpdatedAt.slice(0, 40) : null,
+            changedFields: Array.isArray(it.changedFields)
+              ? it.changedFields.filter((f): f is string => typeof f === 'string').slice(0, 10)
+              : [],
+            ...(Number.isFinite(Number(it.localAmountKs)) ? { localAmountKs: Number(it.localAmountKs) } : {}),
+            ...(Number.isFinite(Number(it.cloudAmountKs)) ? { cloudAmountKs: Number(it.cloudAmountKs) } : {}),
+          };
+        }),
+        localEmptyOrDemoOnly: Boolean(raw.localEmptyOrDemoOnly),
+        cloudEmptyOrDemoOnly: Boolean(raw.cloudEmptyOrDemoOnly),
+        localIsSupersetOfCloud: Boolean(raw.localIsSupersetOfCloud),
+        cloudIsSupersetOfLocal: Boolean(raw.cloudIsSupersetOfLocal),
+      };
+
+      const lang: 'my' | 'en' = language === 'en' ? 'en' : 'my';
+      const ai = getGeminiClient(customApiKey);
+
+      const aiPromise = ai.models.generateContent({
+        model: 'gemini-helium',
+        contents: `Analyze this privacy-safe sync conflict summary between THIS DEVICE (local) and CLOUD (finance_web_v1) for a personal finance app.\n\nSUMMARY_JSON:\n${JSON.stringify(sanitizedSummary)}\n\nChoose the safest decision:\n- "merge" (STRONG DEFAULT): safest whenever both sides have valid unique additions/edits or overlapping financial changes.\n- "use_cloud": ONLY if local is clearly empty/demo-only or cloud is a strict newer superset with zero lost unique local records.\n- "keep_device": ONLY if cloud is clearly empty/demo-only or local is a strict newer superset with zero lost unique cloud records.\nReturn strict JSON: { "decision": "merge"|"use_cloud"|"keep_device", "confidence": 0.0-1.0, "reason_my": "concise Burmese reason", "reason_en": "concise English reason" }. Preferred primary language: ${lang === 'en' ? 'English' : 'Myanmar'}.`,
+        config: {
+          systemInstruction:
+            'You are a conservative financial sync conflict advisor. Protecting user records from data loss is your top priority. Default to "merge" when uncertain or when overlapping edits affect amounts/wallets/dates/types. Never invent figures not present in SUMMARY_JSON. Output strict JSON only.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              decision: { type: Type.STRING },
+              confidence: { type: Type.NUMBER },
+              reason_my: { type: Type.STRING },
+              reason_en: { type: Type.STRING },
+            },
+            required: ['decision', 'confidence', 'reason_my', 'reason_en'],
+          },
+          safetySettings: BLOCK_NONE_SAFETY_SETTINGS,
+        },
+      });
+
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        controller.signal.addEventListener('abort', () => reject(new Error('AI_CONFLICT_TIMEOUT')));
+      });
+
+      const response = await Promise.race([aiPromise, timeoutPromise]);
+      const rawText = response.text?.trim();
+      if (!rawText) {
+        res.status(502).json({ code: 'INVALID_JSON', error: 'Empty AI response.' });
+        return;
+      }
+
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const decision =
+        parsed.decision === 'use_cloud' || parsed.decision === 'keep_device' || parsed.decision === 'merge'
+          ? parsed.decision
+          : null;
+      const confNum = Number(parsed.confidence);
+      if (!decision || !Number.isFinite(confNum)) {
+        res.status(502).json({ code: 'INVALID_JSON', error: 'AI returned invalid decision format.' });
+        return;
+      }
+
+      const confidence = Math.max(0, Math.min(1, confNum));
+      const reason_my =
+        typeof parsed.reason_my === 'string' && parsed.reason_my.trim()
+          ? parsed.reason_my.trim().slice(0, 320)
+          : 'ဒေတာ မပျောက်ဆုံးစေရန် နှစ်ဖက်လုံးကို ပေါင်းစပ်ရန် အကြံပြုပါသည်။';
+      const reason_en =
+        typeof parsed.reason_en === 'string' && parsed.reason_en.trim()
+          ? parsed.reason_en.trim().slice(0, 320)
+          : 'Recommend merging both sides safely to prevent data loss.';
+
+      res.json({
+        decision,
+        confidence,
+        reason_my,
+        reason_en,
+        model: 'gemini-helium',
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const low = msg.toLowerCase();
+      if (msg === 'AI_CONFLICT_TIMEOUT') {
+        res.status(504).json({ code: 'TIMEOUT', error: 'AI conflict decision timed out (10s).' });
+        return;
+      }
+      if (msg === 'GEMINI_API_KEY_MISSING') {
+        res.status(503).json({ code: 'KEY_MISSING', error: 'Gemini API key is missing.' });
+        return;
+      }
+      if (
+        msg.includes('429') ||
+        low.includes('resource_exhausted') ||
+        low.includes('quota') ||
+        low.includes('rate limit')
+      ) {
+        res.status(429).json({ code: 'RATE_LIMIT', error: 'AI quota reached.' });
+        return;
+      }
+      if (
+        msg.includes('401') ||
+        msg.includes('403') ||
+        low.includes('permission_denied') ||
+        low.includes('api_key_invalid') ||
+        low.includes('api key not valid')
+      ) {
+        res.status(403).json({ code: 'INVALID_KEY', error: 'API key rejected.' });
+        return;
+      }
+      if (err instanceof SyntaxError) {
+        res.status(502).json({ code: 'INVALID_JSON', error: 'AI returned invalid JSON.' });
+        return;
+      }
+      console.error('AI conflict resolve error:', err);
+      res.status(502).json({ error: 'AI conflict advisor temporarily unavailable.' });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

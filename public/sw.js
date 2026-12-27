@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ngwe-sayin-finance-v28';
+const CACHE_NAME = 'ngwe-sayin-finance-v29';
 const APP_SHELL = [
   '/',
   '/index.html',

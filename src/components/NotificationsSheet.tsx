@@ -229,7 +229,7 @@ export const NotificationsSheet: React.FC<{
               <div className="text-xs font-semibold text-cyan-200">
                 {lang === 'en' ? 'Browser Alerts' : 'Browser အသိပေးချက်'}
               </div>
-              <p className="text-[11px] text-[#CBD5E1] mt-0.5 leading-snug">
+              <p className="text-xs text-[#CBD5E1] mt-0.5 leading-snug">
                 {lang === 'en'
                   ? 'Receive reminders when budgets or debts need attention.'
                   : 'ဘတ်ဂျက် သို့မဟုတ် အကြွေး ရက်နီးလာပါက သတိပေးချက် လက်ခံရန်။'}
@@ -292,7 +292,7 @@ export const NotificationsSheet: React.FC<{
                     <div className="text-xs font-semibold text-[#F1F5F9] leading-snug">
                       {item.title}
                     </div>
-                    <p className="text-[11px] text-[#CBD5E1] mt-1 leading-relaxed tabular-nums">
+                    <p className="text-xs text-[#CBD5E1] mt-1 leading-relaxed tabular-nums">
                       {item.message}
                     </p>
                     {item.actionLabel && (
@@ -302,7 +302,7 @@ export const NotificationsSheet: React.FC<{
                           onClose();
                           onNavigate(item.targetTab, item.targetSection);
                         }}
-                        className="mt-2 min-h-[34px] px-3 rounded-xl bg-[#0F1A2E]/80 border border-slate-400/20 text-[11px] font-semibold text-cyan-200 hover:border-cyan-400/45 inline-flex items-center gap-1"
+                        className="mt-2 min-h-[34px] px-3 rounded-xl bg-[#0F1A2E]/80 border border-slate-400/20 text-xs font-semibold text-cyan-200 hover:border-cyan-400/45 inline-flex items-center gap-1"
                       >
                         {item.actionLabel}
                         <MSym name="chevron_right" size={14} />

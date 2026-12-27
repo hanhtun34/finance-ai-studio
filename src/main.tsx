@@ -3,7 +3,7 @@ import App from './App.tsx';
 import './index.css';
 import { applyAppIconToDocument, getStoredAppIconId } from './utils/appIcons';
 
-const ACTIVE_CACHE = 'ngwe-sayin-finance-v28';
+const ACTIVE_CACHE = 'ngwe-sayin-finance-v29';
 
 applyAppIconToDocument(getStoredAppIconId());
 
@@ -138,14 +138,14 @@ syncViewport();
 
 // Bugfix round (preserves calculations/CRUD/Undo/CSV/JSON/Supabase sync)
 (() => {
- const st=document.createElement('style');st.textContent='@media(min-width:1024px){main{padding-bottom:7rem!important}}[role=dialog]{animation-duration:.12s!important;transition-duration:.12s!important}input[type=checkbox]{width:1.25rem;height:1.25rem;accent-color:#0891b2}body{word-break:break-word;line-height:1.55}p,span,button,h1,h2,h3{overflow-wrap:break-word}@media(min-width:1024px){aside{position:sticky!important;top:0;height:100dvh;overflow-y:auto}}@media(min-width:768px){.fixed.bottom-24,.fixed.bottom-28{top:1rem!important;bottom:auto!important;right:1rem!important;left:auto!important}}@media(max-width:767px){.fixed.bottom-24,.fixed.bottom-28{top:1rem!important;bottom:auto!important;left:50%!important;right:auto!important;transform:translateX(-50%)}}button .truncate{white-space:normal!important;text-overflow:clip!important}';document.head.appendChild(st);
+ const st=document.createElement('style');st.textContent='[role=dialog]{animation-duration:.12s!important;transition-duration:.12s!important}input[type=checkbox]{width:1.25rem;height:1.25rem;accent-color:#0891b2}body{word-break:break-word;line-height:1.55}p,span,button,h1,h2,h3{overflow-wrap:break-word}@media(min-width:768px){.fixed.bottom-24,.fixed.bottom-28{top:1rem!important;bottom:auto!important;right:1rem!important;left:auto!important}}@media(max-width:767px){.fixed.bottom-24,.fixed.bottom-28{top:1rem!important;bottom:auto!important;left:50%!important;right:auto!important;transform:translateX(-50%)}}button .truncate{white-space:normal!important;text-overflow:clip!important}';document.head.appendChild(st);
  const digits=(s:string)=>s.replace(/[\u1040-\u1049]/g,(c)=>String(c.charCodeAt(0)-0x1040));
  const toast=(msg:string)=>{const d=document.createElement('div');d.textContent=msg;d.style.cssText='position:fixed;top:16px;right:16px;z-index:9999;background:#164e63;color:#fff;padding:12px 16px;border-radius:12px;max-width:min(92vw,420px)';if(innerWidth<768){d.style.left='50%';d.style.right='auto';d.style.transform='translateX(-50%)'}document.body.appendChild(d);setTimeout(()=>d.remove(),4500)};
  const fixText=()=>{const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let n:Node|null;while((n=w.nextNode())){const p=n.parentElement?.tagName;if(p==='SCRIPT'||p==='STYLE'||p==='TEXTAREA'||p==='INPUT')continue;const t=n.textContent||'';const v=digits(t).replace(/-0(?=\s*(ကျပ်|Ks|\s|$))/g,'0').replace(/သော့ခပ်ခြင်း/g,'သော့ခတ်ခြင်း');if(v!==t)n.textContent=v}};
  const addOnce=(anchor:Element|null,key:string,html:string)=>{if(!anchor||document.querySelector('[data-fix="'+key+'"]'))return;const d=document.createElement('div');d.setAttribute('data-fix',key);d.innerHTML=html;d.style.cssText='font-size:12px;opacity:.9;padding:6px 4px;line-height:1.6';anchor.parentElement?.insertBefore(d,anchor.nextSibling)};
  const scan=()=>{try{fixText();const btns=[...document.querySelectorAll('button')];
-  const demoLoaded=/Demo data ရှိနေပါသည်/.test(document.body.innerText)||btns.some(b=>/Demo data ဖျက်ရန်\s*\([1-9]/.test(b.textContent||''));
-  btns.forEach(b=>{if(/Demo data ထည့်ရန်|Load demo/.test(b.textContent||'')){(b as HTMLButtonElement).disabled=demoLoaded;(b as HTMLButtonElement).style.opacity=demoLoaded?'.45':'1'}});
+  const demoLoaded=/(Demo data|နမူနာဒေတာ)\s*ရှိနေပါသည်/.test(document.body.innerText)||btns.some(b=>/(Demo data|နမူနာဒေတာ)\s*ဖျက်ရန်\s*\([1-9]/.test(b.textContent||''));
+  btns.forEach(b=>{if(/(Demo data|နမူနာဒေတာ)\s*ထည့်ရန်|Load demo/.test(b.textContent||'')){(b as HTMLButtonElement).disabled=demoLoaded;(b as HTMLButtonElement).style.opacity=demoLoaded?'.45':'1'}});
   const novaOpen=Boolean(document.querySelector('[role="dialog"][aria-label="Nova Assistant"]'));
   document.querySelectorAll<HTMLElement>('[data-quick-action-bar]').forEach((bar)=>{bar.style.visibility='visible';});
   if(!novaOpen){document.body.classList.remove('nova-kb-lock');}

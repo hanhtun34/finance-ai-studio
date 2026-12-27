@@ -252,7 +252,7 @@ export const NovaAssistant: React.FC<{
           type="button"
           onClick={() => setOpen(true)}
           aria-label="Open Nova Assistant"
-          className="m3-tonal-chip m3-state-layer fixed bottom-[calc(var(--bottom-nav-h)+var(--action-bar-h)+var(--safe-b)+10px)] right-4 lg:bottom-5 lg:right-6 z-40 h-11 pl-2 pr-3.5 rounded-full shadow-lg shadow-black/40 border border-cyan-400/35 backdrop-blur-md flex items-center gap-2"
+          className="m3-tonal-chip m3-state-layer fixed bottom-[calc(var(--bottom-nav-h)+var(--action-bar-h)+var(--safe-b)+10px)] right-4 lg:bottom-5 lg:right-5 z-40 h-11 pl-2 pr-3.5 rounded-full shadow-xl shadow-black/45 border border-cyan-400/35 backdrop-blur-xl flex items-center gap-2"
         >
           <NovaAvatar size={30} thinking={loading} />
           <span className="text-xs font-semibold whitespace-nowrap">{getText(lang, 'novaTitle')}</span>
@@ -278,7 +278,7 @@ export const NovaAssistant: React.FC<{
                     <span className="text-sm font-bold text-[#F1F5F9]">{getText(lang, 'novaTitle')}</span>
                     <MSym name="verified_user" size={14} filled className="text-cyan-300" />
                   </div>
-                  <div className="text-[10px] text-[#9BB0C9] truncate">
+                  <div className="text-xs text-[#B4C6DC] truncate">
                     {mode === 'finance' ? getText(lang, 'novaFinanceSub') : getText(lang, 'novaGeneralSub')}
                   </div>
                 </div>
@@ -288,8 +288,8 @@ export const NovaAssistant: React.FC<{
                   type="button"
                   onClick={() => setKeyDrawerOpen((v) => !v)}
                   aria-label={getText(lang, 'novaKeyDrawer')}
-                  className={`min-h-[34px] px-2 flex items-center gap-1 rounded-xl transition-colors text-[10px] font-mono ${
-                    keyDrawerOpen ? 'bg-cyan-400/20 text-cyan-200' : 'text-slate-300 hover:bg-slate-400/10'
+                  className={`min-h-[34px] px-2 flex items-center gap-1 rounded-xl transition-colors text-xs font-mono ${
+                    keyDrawerOpen ? 'bg-cyan-400/20 text-cyan-200' : 'text-slate-200 hover:bg-slate-400/10'
                   }`}
                 >
                   <MSym name="key" size={16} />
@@ -335,7 +335,7 @@ export const NovaAssistant: React.FC<{
           <ApiKeyDrawer open={keyDrawerOpen} onClose={() => setKeyDrawerOpen(false)} />
 
           {rotateNotice && (
-            <div className="px-3.5 py-1.5 bg-amber-500/12 border-b border-amber-400/25 text-[11px] text-amber-200 flex items-center justify-between gap-2 shrink-0">
+            <div className="px-3.5 py-1.5 bg-amber-500/12 border-b border-amber-400/25 text-xs text-amber-200 flex items-center justify-between gap-2 shrink-0">
               <span className="flex items-center gap-1.5 min-w-0 truncate">
                 <MSym name="sync" size={13} className="shrink-0" />
                 <span className="truncate">{rotateNotice}</span>
@@ -374,7 +374,7 @@ export const NovaAssistant: React.FC<{
                             ? `Hi${data.settings.profileName?.trim() ? `, ${data.settings.profileName.trim()}` : ''}! I'm Nova.`
                             : `မင်္ဂလာပါ${data.settings.profileName?.trim() ? ` ${data.settings.profileName.trim()}` : ''} · Nova ပါ`}
                         </div>
-                        <div className="text-[11px] text-[#9BB0C9] truncate">
+                        <div className="text-xs text-[#B4C6DC] truncate">
                           {mode === 'finance'
                             ? lang === 'en'
                               ? 'Your space finance companion'
@@ -399,7 +399,7 @@ export const NovaAssistant: React.FC<{
                 </div>
 
                 {mode === 'finance' && lastServerBadge && (
-                  <div className="text-[11px] text-cyan-300/90 flex items-center gap-1.5 px-1">
+                  <div className="text-xs text-cyan-300/95 flex items-center gap-1.5 px-1">
                     <MSym name="verified" size={14} />
                     {lang === 'en' ? `Last server-computed balance: ${lastServerBadge}` : `နောက်ဆုံး Server တွက်ချက်မှု: ${lastServerBadge}`}
                   </div>

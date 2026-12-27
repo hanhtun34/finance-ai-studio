@@ -193,7 +193,7 @@ export const TransactionsView: React.FC<{
       {/* Compact summary strip */}
       <div className="grid grid-cols-2 gap-3">
         <div className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 px-4 py-3 min-w-0">
-          <div className="text-[11px] text-[#9BB0C9] truncate">
+          <div className="text-xs text-[#B4C6DC] truncate">
             {getText(lang, 'income')} ({filtered.filter((t) => t.type === 'income').length})
           </div>
           <div className="text-sm sm:text-base font-bold text-emerald-400 tabular-nums mt-0.5 truncate">
@@ -201,7 +201,7 @@ export const TransactionsView: React.FC<{
           </div>
         </div>
         <div className="rounded-2xl bg-[#0F1A2E] border border-slate-400/12 px-4 py-3 min-w-0">
-          <div className="text-[11px] text-[#9BB0C9] truncate">
+          <div className="text-xs text-[#B4C6DC] truncate">
             {getText(lang, 'expense')} ({filtered.filter((t) => t.type === 'expense').length})
           </div>
           <div className="text-sm sm:text-base font-bold text-rose-400 tabular-nums mt-0.5 truncate">
@@ -234,7 +234,7 @@ export const TransactionsView: React.FC<{
                   <span className="text-xs font-semibold text-[#CBD5E1] truncate">
                     {lang === 'en' ? dateKey : formatBurmeseDate(dateKey)}
                   </span>
-                  <span className="text-[11px] tabular-nums text-[#9BB0C9] whitespace-nowrap">
+                  <span className="text-xs tabular-nums text-[#B4C6DC] whitespace-nowrap">
                     {dayInc > 0 && <span className="text-emerald-400 mr-2">+{dayInc.toLocaleString()}</span>}
                     {dayExp > 0 && <span className="text-rose-400">-{dayExp.toLocaleString()}</span>}
                   </span>
@@ -403,7 +403,7 @@ export const TransactionsView: React.FC<{
             <button
               type="button"
               onClick={() => setBulkSheet('category')}
-              className="min-h-[38px] px-2.5 rounded-xl bg-[#16243D] text-[#E8EFF8] text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
+              className="min-h-[38px] px-2.5 rounded-xl bg-[#16243D] text-[#E8EFF8] text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
             >
               <MSym name="category" size={15} className="text-cyan-300" />
               {getText(lang, 'bulkCategory')}
@@ -411,7 +411,7 @@ export const TransactionsView: React.FC<{
             <button
               type="button"
               onClick={() => setBulkSheet('wallet')}
-              className="min-h-[38px] px-2.5 rounded-xl bg-[#16243D] text-[#E8EFF8] text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
+              className="min-h-[38px] px-2.5 rounded-xl bg-[#16243D] text-[#E8EFF8] text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
             >
               <MSym name="account_balance_wallet" size={15} className="text-cyan-300" />
               {getText(lang, 'bulkWallet')}
@@ -419,7 +419,7 @@ export const TransactionsView: React.FC<{
             <button
               type="button"
               onClick={() => setBulkSheet('tag')}
-              className="min-h-[38px] px-2.5 rounded-xl bg-[#16243D] text-[#E8EFF8] text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
+              className="min-h-[38px] px-2.5 rounded-xl bg-[#16243D] text-[#E8EFF8] text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
             >
               <MSym name="label" size={15} className="text-cyan-300" />
               {getText(lang, 'bulkTag')}
@@ -427,7 +427,7 @@ export const TransactionsView: React.FC<{
             <button
               type="button"
               onClick={() => setConfirmBulkDelete(true)}
-              className="min-h-[38px] px-2.5 rounded-xl bg-rose-500/20 border border-rose-400/35 text-rose-200 text-[11px] font-bold flex items-center gap-1 whitespace-nowrap"
+              className="min-h-[38px] px-2.5 rounded-xl bg-rose-500/20 border border-rose-400/35 text-rose-200 text-xs font-bold flex items-center gap-1 whitespace-nowrap"
             >
               <MSym name="delete" size={15} />
               {getText(lang, 'delete')} ({selectedIds.size})

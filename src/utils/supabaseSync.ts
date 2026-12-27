@@ -1,6 +1,7 @@
 import { isValidThemeId } from './themes';
 import { isValidAppIconId } from './appIcons';
 import {
+  AiConflictDecision,
   AnimatedAvatarId,
   AppDataState,
   AuthSession,
@@ -9,9 +10,13 @@ import {
   PendingSyncConflict,
   RecurringRule,
   SyncConflict,
+  SyncConflictOverlapItem,
+  SyncConflictSideStats,
+  SyncConflictSummaryPayload,
   SyncConflictTrigger,
   SyncErrorReason,
   SyncSidePreview,
+  SyncTombstones,
   Transaction,
   Wallet,
 } from '../types';
@@ -34,18 +39,36 @@ import {
   normalizeTemplates,
 } from './entryHelpers';
 
+const ENV_SB_URL = (import.meta.env?.VITE_SUPABASE_URL || '').trim();
+const ENV_SB_ANON = (import.meta.env?.VITE_SUPABASE_ANON_KEY || '').trim();
 // Exact Supabase backend & sync format matched from https://hanhtun34.github.io/finance-app/
-export const SB_URL =
-  (import.meta.env?.VITE_SUPABASE_URL || '').trim() || 'https://byhocfzwlbhzmkusnflx.supabase.co';
-export const SB_ANON =
-  (import.meta.env?.VITE_SUPABASE_ANON_KEY || '').trim() || 'sb_publishable_TTe0Edac7tcvgn77Kns6Vw_ix7AVHXY';
+export const SB_URL = ENV_SB_URL || 'https://byhocfzwlbhzmkusnflx.supabase.co';
+export const SB_ANON = ENV_SB_ANON || 'sb_publishable_TTe0Edac7tcvgn77Kns6Vw_ix7AVHXY';
+
+export function getSupabaseConfigStatus(): {
+  configured: boolean;
+  usingEnv: boolean;
+  missingKeys: string[];
+} {
+  const missingKeys: string[] = [];
+  if (!SB_URL) missingKeys.push('VITE_SUPABASE_URL');
+  if (!SB_ANON) missingKeys.push('VITE_SUPABASE_ANON_KEY');
+  return {
+    configured: missingKeys.length === 0,
+    usingEnv: Boolean(ENV_SB_URL && ENV_SB_ANON),
+    missingKeys,
+  };
+}
 
 export const SB_SESSION_KEY = 'ngweSyncSession';
 export const SYNC_TABLE = 'ai_studio_sync';
 export const SYNC_ROW_KEY = 'user_id';
 export const SYNC_ENVELOPE_KEY = 'finance_web_v1';
+export const SAME_BROWSER_SYNC_CHANNEL = 'ngwe_sayin_sync_bc_v1';
 const SB_DEVICE_KEY = 'ngweSayinDeviceId';
 const SB_META_KEY = 'ngweSyncLiveMeta';
+const MAX_TOMBSTONES = 500;
+const recentLocalMutationIds = new Set<string>();
 
 export interface SupabaseSyncRow {
   data: Record<string, unknown> | string | null;
@@ -55,8 +78,11 @@ export interface SupabaseSyncRow {
 export interface FinanceWebV1Envelope {
   app: 'ngwe-sayin-finance-web';
   version: 2;
+  rev?: number;
+  mutationId?: string;
   savedAt: string;
   deviceId: string;
+  deviceName?: string;
   hash: string;
   data: {
     profile: {
@@ -69,7 +95,7 @@ export interface FinanceWebV1Envelope {
       themeId?: string;
       appIconId?: string;
     };
-    wallets: Array<{ id: string; name: string; icon: string; opening: number; color?: string; note?: string }>;
+    wallets: Array<{ id: string; name: string; icon: string; opening: number; color?: string; note?: string; updatedAt?: string; _ts?: number }>;
     txs: Array<{
       id: string;
       type: 'income' | 'expense' | 'transfer';
@@ -117,6 +143,7 @@ export interface FinanceWebV1Envelope {
       mode?: 'auto' | 'remind';
       active?: boolean;
       note?: string;
+      updatedAt?: string;
       _ts?: number;
     }>;
     budget: number;
@@ -127,6 +154,7 @@ export interface FinanceWebV1Envelope {
     savingsGoals?: AppDataState['savingsGoals'];
     templates?: AppDataState['templates'];
     entryMemory?: AppDataState['entryMemory'];
+    tombstones?: SyncTombstones;
   };
 }
 
@@ -169,6 +197,87 @@ export function getDeviceId(): string {
   }
 }
 
+export function getDeviceName(deviceId?: string): string {
+  const suffix = (deviceId || getDeviceId()).replace(/^dev_/, '').slice(0, 4).toUpperCase();
+  if (typeof navigator === 'undefined') return `Device-${suffix}`;
+  const ua = navigator.userAgent || '';
+  if (/iPhone/i.test(ua)) return `iPhone-${suffix}`;
+  if (/iPad/i.test(ua)) return `iPad-${suffix}`;
+  if (/Android/i.test(ua)) return `Android-${suffix}`;
+  if (/Mac/i.test(ua)) return `Mac-${suffix}`;
+  if (/Windows/i.test(ua)) return `PC-${suffix}`;
+  return `Web-${suffix}`;
+}
+
+export function makeMutationId(): string {
+  return `mut_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function recordLocalMutationId(mutationId: string): void {
+  if (!mutationId) return;
+  recentLocalMutationIds.add(mutationId);
+  if (recentLocalMutationIds.size > 64) {
+    const first = recentLocalMutationIds.values().next().value;
+    if (first) recentLocalMutationIds.delete(first);
+  }
+}
+
+export function isLocalMutationId(mutationId?: string | null): boolean {
+  return Boolean(mutationId && recentLocalMutationIds.has(mutationId));
+}
+
+export function tombstoneKey(
+  collection: 'wallets' | 'transactions' | 'debts' | 'recurringRules' | 'budgets' | 'savingsGoals' | 'categories' | 'tags' | 'templates',
+  id: string
+): string {
+  return `${collection}:${id}`;
+}
+
+export function mergeTombstones(a?: SyncTombstones, b?: SyncTombstones): SyncTombstones {
+  const out: SyncTombstones = {};
+  const apply = (src?: SyncTombstones) => {
+    if (!src || typeof src !== 'object') return;
+    for (const [k, v] of Object.entries(src)) {
+      if (!v || typeof v !== 'object' || typeof v.deletedAt !== 'string') continue;
+      const existing = out[k];
+      if (!existing) {
+        out[k] = { deletedAt: v.deletedAt, rev: v.rev, deviceId: v.deviceId };
+      } else {
+        const prevMs = Date.parse(existing.deletedAt) || 0;
+        const nextMs = Date.parse(v.deletedAt) || 0;
+        const prevRev = Number(existing.rev) || 0;
+        const nextRev = Number(v.rev) || 0;
+        if (nextMs > prevMs || (nextMs === prevMs && nextRev > prevRev)) {
+          out[k] = { deletedAt: v.deletedAt, rev: v.rev, deviceId: v.deviceId };
+        }
+      }
+    }
+  };
+  apply(a);
+  apply(b);
+  const entries = Object.entries(out);
+  if (entries.length <= MAX_TOMBSTONES) return out;
+  entries.sort((x, y) => (Date.parse(y[1].deletedAt) || 0) - (Date.parse(x[1].deletedAt) || 0));
+  return Object.fromEntries(entries.slice(0, MAX_TOMBSTONES));
+}
+
+export function isTombstoned(
+  tombstones: SyncTombstones | undefined,
+  collection: 'wallets' | 'transactions' | 'debts' | 'recurringRules' | 'budgets' | 'savingsGoals' | 'categories' | 'tags' | 'templates',
+  id: string,
+  itemUpdatedAt?: string
+): boolean {
+  if (!tombstones) return false;
+  const entry = tombstones[tombstoneKey(collection, id)];
+  if (!entry?.deletedAt) return false;
+  const delMs = Date.parse(entry.deletedAt) || 0;
+  if (!delMs) return false;
+  if (!itemUpdatedAt) return true;
+  const updMs = Date.parse(itemUpdatedAt) || 0;
+  // Tombstone wins unless the item was explicitly re-saved/restored strictly after deletion
+  return delMs >= updMs;
+}
+
 export function loadSupabaseSession(): AuthSession | null {
   try {
     const raw = localStorage.getItem(SB_SESSION_KEY);
@@ -194,6 +303,7 @@ export interface SyncBaselineMeta {
   hash: string;
   contentHash?: string;
   savedAt?: string;
+  rev?: number;
 }
 
 export function loadSyncMeta(userId?: string): SyncBaselineMeta | null {
@@ -213,7 +323,8 @@ export function saveSyncMeta(
   userId: string,
   hash: string,
   contentHash?: string,
-  savedAt?: string
+  savedAt?: string,
+  rev?: number
 ): void {
   try {
     const payload: SyncBaselineMeta = {
@@ -221,6 +332,7 @@ export function saveSyncMeta(
       hash,
       ...(contentHash ? { contentHash } : {}),
       ...(savedAt ? { savedAt } : {}),
+      ...(typeof rev === 'number' && Number.isFinite(rev) ? { rev } : {}),
     };
     localStorage.setItem(SB_META_KEY, JSON.stringify(payload));
   } catch {
@@ -246,6 +358,15 @@ export function classifySyncError(err: unknown, lang: 'my' | 'en'): {
   const code = (err as { code?: string } | null)?.code || '';
   const status = (err as { status?: number } | null)?.status;
 
+  if (code === 'SYNC_CONFIG' || /missing supabase configuration/i.test(raw)) {
+    return {
+      reason: 'config',
+      message:
+        lang === 'en'
+          ? `Supabase settings missing (${raw}). Please configure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.`
+          : `Supabase ချိတ်ဆက်မှု ဆက်တင် မပြည့်စုံပါ (${raw})။ VITE_SUPABASE_URL နှင့် VITE_SUPABASE_ANON_KEY ကို စစ်ဆေးပါ။`,
+    };
+  }
   if (code === 'SYNC_CONFLICT' || /SYNC_CONFLICT|conflict/i.test(raw)) {
     return {
       reason: 'conflict',
@@ -305,6 +426,14 @@ export function classifySyncError(err: unknown, lang: 'my' | 'en'): {
 }
 
 async function sbFetch(path: string, session: AuthSession | null, opts: RequestInit = {}) {
+  const cfg = getSupabaseConfigStatus();
+  if (!cfg.configured) {
+    const cfgErr = new Error(
+      `Missing Supabase configuration: ${cfg.missingKeys.join(', ')}`
+    ) as Error & { code?: string };
+    cfgErr.code = 'SYNC_CONFIG';
+    throw cfgErr;
+  }
   const headers: Record<string, string> = {
     apikey: SB_ANON,
     'Content-Type': 'application/json',
@@ -592,7 +721,10 @@ export function extractFinanceWebV1Payload(row: SupabaseSyncRow | null): Extract
 
 // Convert our internal AppDataState -> exact finance_web_v1 payload
 // NEVER includes API keys, PIN, hiddenNotes, OR demo records!
-export function toFinanceWebV1Envelope(state: AppDataState): FinanceWebV1Envelope {
+export function toFinanceWebV1Envelope(
+  state: AppDataState,
+  meta?: { rev?: number; mutationId?: string; deviceId?: string; deviceName?: string }
+): FinanceWebV1Envelope {
   const catNameById = new Map(state.categories.map((c) => [c.id, c.name]));
   const realBudgets = state.budgets.filter((b) => !isDemoRecord(b as unknown as Record<string, unknown> & { id: string; isDemo?: boolean }, 'budgets'));
   const realTxs = state.transactions.filter((t) => !isDemoRecord(t as unknown as Record<string, unknown> & { id: string; isDemo?: boolean }, 'transactions'));
@@ -608,6 +740,9 @@ export function toFinanceWebV1Envelope(state: AppDataState): FinanceWebV1Envelop
     typeof rawPhoto === 'string' && rawPhoto.length > 0 && rawPhoto.length <= 40000
       ? rawPhoto
       : undefined;
+
+  const tombstones = state.tombstones && Object.keys(state.tombstones).length > 0 ? mergeTombstones(state.tombstones) : undefined;
+  const deviceId = meta?.deviceId || getDeviceId();
 
   const safeData: FinanceWebV1Envelope['data'] = {
     profile: {
@@ -632,6 +767,8 @@ export function toFinanceWebV1Envelope(state: AppDataState): FinanceWebV1Envelop
       opening: isWalletDemoOpening(w) ? 0 : Number(w.openingBalance) || 0,
       color: w.color,
       note: w.note || '',
+      updatedAt: w.updatedAt || w.createdAt,
+      _ts: Date.parse(w.updatedAt || w.createdAt) || Date.now(),
     })),
     txs: realTxs.map((t) => ({
       id: t.id,
@@ -680,6 +817,8 @@ export function toFinanceWebV1Envelope(state: AppDataState): FinanceWebV1Envelop
       mode: r.mode,
       active: r.active,
       note: r.note || '',
+      updatedAt: r.updatedAt || r.createdAt,
+      _ts: Date.parse(r.updatedAt || r.createdAt) || Date.now(),
     })),
     budget: totalBudget,
     payday: state.settings.salaryDay,
@@ -691,13 +830,17 @@ export function toFinanceWebV1Envelope(state: AppDataState): FinanceWebV1Envelop
     ...(state.entryMemory && (state.entryMemory.recentNotes?.length > 0 || Object.keys(state.entryMemory.byType || {}).length > 0)
       ? { entryMemory: state.entryMemory }
       : {}),
+    ...(tombstones ? { tombstones } : {}),
   };
 
   return {
     app: 'ngwe-sayin-finance-web',
     version: 2,
+    ...(typeof meta?.rev === 'number' && Number.isFinite(meta.rev) ? { rev: Math.max(1, Math.round(meta.rev)) } : {}),
+    ...(meta?.mutationId ? { mutationId: meta.mutationId } : {}),
     savedAt: new Date().toISOString(),
-    deviceId: getDeviceId(),
+    deviceId,
+    deviceName: meta?.deviceName || getDeviceName(deviceId),
     hash: computeDataHash(safeData),
     data: safeData,
   };
@@ -718,6 +861,7 @@ export function fromFinanceWebV1Data(
   savingsGoals: AppDataState['savingsGoals'];
   templates: NonNullable<AppDataState['templates']>;
   entryMemory?: AppDataState['entryMemory'];
+  tombstones: SyncTombstones;
   warnings: string[];
 } {
   const warnings: string[] = [];
@@ -755,6 +899,7 @@ export function fromFinanceWebV1Data(
       isDefault: Boolean(w.isDefault),
       demoOpeningApplied: typeof w.demoOpeningApplied === 'boolean' ? w.demoOpeningApplied : undefined,
       createdAt: toIsoTimestamp(w.createdAt ?? w._ts, nowIso),
+      updatedAt: toIsoTimestamp(w.updatedAt ?? w._ts ?? w.createdAt, nowIso),
     });
   }
 
@@ -899,6 +1044,7 @@ export function fromFinanceWebV1Data(
       tagIds: Array.isArray(r.tagIds) ? r.tagIds.map(String) : [],
       isDemo: typeof r.isDemo === 'boolean' ? r.isDemo : undefined,
       createdAt: toIsoTimestamp(r.createdAt ?? r._ts, nowIso),
+      updatedAt: toIsoTimestamp(r.updatedAt ?? r._ts ?? r.createdAt, nowIso),
     });
   }
 
@@ -913,6 +1059,11 @@ export function fromFinanceWebV1Data(
     savingsGoals: Array.isArray(remote.savingsGoals) ? (remote.savingsGoals as AppDataState['savingsGoals']) : [],
     templates: normalizeTemplates(remote.templates),
     entryMemory: remote.entryMemory ? normalizeEntryMemory(remote.entryMemory) : undefined,
+    tombstones: mergeTombstones(
+      remote.tombstones && typeof remote.tombstones === 'object' && !Array.isArray(remote.tombstones)
+        ? (remote.tombstones as SyncTombstones)
+        : undefined
+    ),
     warnings,
   };
 }
@@ -954,16 +1105,84 @@ export async function fetchSupabaseSyncRow(
   return withCanonicalKey || rows[0];
 }
 
+export interface EnvelopeMeta {
+  rev: number;
+  deviceId: string | null;
+  deviceName: string | null;
+  mutationId: string | null;
+  savedAt: string | null;
+  hash: string | null;
+}
+
+export function getEnvelopeMeta(row: SupabaseSyncRow | null): EnvelopeMeta {
+  if (!row) return { rev: 0, deviceId: null, deviceName: null, mutationId: null, savedAt: null, hash: null };
+  const data = parseRowDataObject(row.data);
+  let slot: unknown = data[SYNC_ENVELOPE_KEY] ?? data.financeWebV1 ?? data.finance_data ?? null;
+  if (typeof slot === 'string') {
+    try {
+      slot = JSON.parse(slot);
+    } catch {
+      slot = null;
+    }
+  }
+  const obj = slot && typeof slot === 'object' && !Array.isArray(slot) ? (slot as Record<string, unknown>) : {};
+  return {
+    rev: Number.isFinite(Number(obj.rev)) ? Math.max(0, Math.round(Number(obj.rev))) : 0,
+    deviceId: typeof obj.deviceId === 'string' && obj.deviceId ? obj.deviceId : null,
+    deviceName: typeof obj.deviceName === 'string' && obj.deviceName ? obj.deviceName : null,
+    mutationId: typeof obj.mutationId === 'string' && obj.mutationId ? obj.mutationId : null,
+    savedAt:
+      typeof obj.savedAt === 'string'
+        ? obj.savedAt
+        : typeof row.updated_at === 'string'
+        ? row.updated_at
+        : null,
+    hash: typeof obj.hash === 'string' && obj.hash ? obj.hash : null,
+  };
+}
+
+export function isOwnEnvelopeEcho(row: SupabaseSyncRow | null, selfDeviceId?: string): boolean {
+  const meta = getEnvelopeMeta(row);
+  if (meta.mutationId && isLocalMutationId(meta.mutationId)) return true;
+  if (selfDeviceId && meta.deviceId === selfDeviceId && meta.mutationId && isLocalMutationId(meta.mutationId)) {
+    return true;
+  }
+  return false;
+}
+
 // Single-copy optimistic write to ai_studio_sync[user_id].data.finance_web_v1
 // - Never writes a second table, second row, or alternate envelope key
+// - Compare-and-swap via expected updated_at AND expected rev
 // - Idempotent: skips redundant network write if cloud hash already matches
 export async function pushFinanceWebV1(
   session: AuthSession,
   onSessionUpdate: (s: AuthSession) => void,
   state: AppDataState,
-  existingRow: SupabaseSyncRow | null
-): Promise<{ savedAt: string; hash: string; pushedCount: number; row: SupabaseSyncRow; skippedUnchanged?: boolean }> {
-  const envelope = toFinanceWebV1Envelope(state);
+  existingRow: SupabaseSyncRow | null,
+  opts?: { expectedRev?: number; mutationId?: string }
+): Promise<{
+  savedAt: string;
+  hash: string;
+  rev: number;
+  mutationId: string;
+  pushedCount: number;
+  row: SupabaseSyncRow;
+  skippedUnchanged?: boolean;
+}> {
+  const existingMeta = getEnvelopeMeta(existingRow);
+  if (
+    typeof opts?.expectedRev === 'number' &&
+    existingRow &&
+    existingMeta.rev > opts.expectedRev
+  ) {
+    const err = new Error('SYNC_CONFLICT') as Error & { code?: string };
+    err.code = 'SYNC_CONFLICT';
+    throw err;
+  }
+
+  const nextRev = Math.max(existingMeta.rev, opts?.expectedRev || 0) + 1;
+  const mutationId = opts?.mutationId || makeMutationId();
+  const envelope = toFinanceWebV1Envelope(state, { rev: nextRev, mutationId });
   const pushedCount =
     envelope.data.txs.length +
     envelope.data.debts.length +
@@ -987,10 +1206,13 @@ export async function pushFinanceWebV1(
       typeof (existingEnvelope as Record<string, unknown>).savedAt === 'string'
         ? String((existingEnvelope as Record<string, unknown>).savedAt)
         : existingRow.updated_at || envelope.savedAt;
-    saveSyncMeta(session.user.id, envelope.hash, contentHash, existingSavedAt);
+    const stableRev = existingMeta.rev || 1;
+    saveSyncMeta(session.user.id, envelope.hash, contentHash, existingSavedAt, stableRev);
     return {
       savedAt: existingSavedAt,
       hash: envelope.hash,
+      rev: stableRev,
+      mutationId: existingMeta.mutationId || mutationId,
       pushedCount,
       row: existingRow,
       skippedUnchanged: true,
@@ -998,6 +1220,7 @@ export async function pushFinanceWebV1(
   }
 
   // Strictly write ONLY the single canonical key "finance_web_v1"
+  recordLocalMutationId(mutationId);
   baseData[SYNC_ENVELOPE_KEY] = envelope;
   const nextUpdatedAt = new Date().toISOString();
 
@@ -1022,8 +1245,15 @@ export async function pushFinanceWebV1(
       err.code = 'SYNC_CONFLICT';
       throw err;
     }
-    saveSyncMeta(session.user.id, envelope.hash, contentHash, envelope.savedAt);
-    return { savedAt: envelope.savedAt, hash: envelope.hash, pushedCount, row: rows[0] };
+    saveSyncMeta(session.user.id, envelope.hash, contentHash, envelope.savedAt, nextRev);
+    return {
+      savedAt: envelope.savedAt,
+      hash: envelope.hash,
+      rev: nextRev,
+      mutationId,
+      pushedCount,
+      row: rows[0],
+    };
   }
 
   // No row exists yet for this user_id: create the single row (never upsert-overwrite a race-created row)
@@ -1042,10 +1272,12 @@ export async function pushFinanceWebV1(
         }),
       }
     )) as SupabaseSyncRow[] | null;
-    saveSyncMeta(session.user.id, envelope.hash, contentHash, envelope.savedAt);
+    saveSyncMeta(session.user.id, envelope.hash, contentHash, envelope.savedAt, nextRev);
     return {
       savedAt: envelope.savedAt,
       hash: envelope.hash,
+      rev: nextRev,
+      mutationId,
       pushedCount,
       row: rows?.[0] || { data: baseData, updated_at: nextUpdatedAt },
     };
@@ -1110,6 +1342,8 @@ export function mergeCollectionsSafe(
     return false;
   };
 
+  const mergedTombstones = mergeTombstones(workingLocal.tombstones, remote.tombstones);
+
   const mergeById = <T extends { id: string; updatedAt?: string }>(
     coll: SyncConflict['collection'],
     locArr: T[],
@@ -1117,9 +1351,13 @@ export function mergeCollectionsSafe(
     demoKind?: 'transactions' | 'debts' | 'recurringRules'
   ): T[] => {
     const map = new Map<string, T>();
-    for (const item of locArr) map.set(item.id, item);
+    for (const item of locArr) {
+      if (isTombstoned(mergedTombstones, coll, item.id, item.updatedAt)) continue;
+      map.set(item.id, item);
+    }
 
     for (const rItem of remArr) {
+      if (isTombstoned(mergedTombstones, coll, rItem.id, rItem.updatedAt)) continue;
       if (
         demoKind &&
         !map.has(rItem.id) &&
@@ -1358,15 +1596,29 @@ export function mergeCollectionsSafe(
       transactions: finalCanon.transactions,
       debts: finalCanon.debts,
       recurringRules: finalCanon.recurringRules,
-      categories: ensureRequiredDefaultCategories(mergeSimple(workingLocal.categories, remote.categories)),
-      tags: mergeSimple(workingLocal.tags, remote.tags, 'tags'),
-      budgets: mergeSimple(workingLocal.budgets, remote.budgets, 'budgets'),
-      savingsGoals: finalCanon.savingsGoals,
+      categories: ensureRequiredDefaultCategories(
+        mergeSimple(workingLocal.categories, remote.categories).filter(
+          (c) => !isTombstoned(mergedTombstones, 'categories', c.id)
+        )
+      ),
+      tags: mergeSimple(workingLocal.tags, remote.tags, 'tags').filter(
+        (t) => !isTombstoned(mergedTombstones, 'tags', t.id)
+      ),
+      budgets: mergeSimple(workingLocal.budgets, remote.budgets, 'budgets').filter(
+        (b) => !isTombstoned(mergedTombstones, 'budgets', b.id, b.updatedAt)
+      ),
+      savingsGoals: finalCanon.savingsGoals.filter(
+        (g) => !isTombstoned(mergedTombstones, 'savingsGoals', g.id, g.updatedAt)
+      ),
       templates: (() => {
         const localTpls = normalizeTemplates(workingLocal.templates);
         const remoteTpls = normalizeTemplates(remote.templates);
-        const tplMap = new Map(localTpls.map((t) => [t.id, t]));
+        const tplMap = new Map<string, (typeof localTpls)[number]>();
+        for (const t of localTpls) {
+          if (!isTombstoned(mergedTombstones, 'templates', t.id, t.updatedAt)) tplMap.set(t.id, t);
+        }
         for (const rt of remoteTpls) {
+          if (isTombstoned(mergedTombstones, 'templates', rt.id, rt.updatedAt)) continue;
           const lt = tplMap.get(rt.id);
           if (!lt) {
             tplMap.set(rt.id, rt);
@@ -1379,6 +1631,7 @@ export function mergeCollectionsSafe(
         return Array.from(tplMap.values()).sort((a, b) => a.sortOrder - b.sortOrder);
       })(),
       entryMemory: mergeEntryMemory(workingLocal.entryMemory, remote.entryMemory),
+      tombstones: mergedTombstones,
       ...(mergedSettings ? { settings: mergedSettings } : {}),
       demoStatus: workingLocal.demoStatus,
       demoCleared: workingLocal.demoCleared,
@@ -1504,6 +1757,13 @@ export function computeCanonicalContentHash(state: AppDataState): string {
             note: tpl.note || '',
             sortOrder: tpl.sortOrder,
           })),
+        }
+      : {}),
+    ...(cleanState.tombstones && Object.keys(cleanState.tombstones).length > 0
+      ? {
+          tombstones: Object.keys(cleanState.tombstones)
+            .sort()
+            .map((k) => [k, cleanState.tombstones![k].deletedAt]),
         }
       : {}),
   };
@@ -1702,6 +1962,7 @@ export function buildCloudReplacedState(
       savingsGoals: finalCanon.savingsGoals,
       templates: remote.templates,
       entryMemory: remote.entryMemory ? normalizeEntryMemory(remote.entryMemory) : localReal.entryMemory,
+      tombstones: mergeTombstones(remote.tombstones),
       settings: mergeSafeProfileSettings(localReal.settings, remoteRaw),
     },
     warnings: remote.warnings,
@@ -1952,6 +2213,20 @@ export function evaluateSyncPlan(
         : cloudLastModified
       : localLastModified || cloudLastModified;
 
+  const remoteMeta = getEnvelopeMeta(remoteRow);
+  const baselineRev = loadSyncMeta(userId)?.rev || 0;
+  const selfDeviceId = getDeviceId();
+  const conflictSummary = buildConflictSummaryForAi({
+    localState: localRealState,
+    cloudState,
+    localDeviceId: selfDeviceId,
+    remoteDeviceId: remoteMeta.deviceId,
+    localRev: baselineRev,
+    remoteRev: remoteMeta.rev,
+    localLastModified,
+    cloudLastModified,
+  });
+
   const conflict: PendingSyncConflict = {
     id: `sc_${Date.now().toString(36)}`,
     trigger,
@@ -1961,16 +2236,691 @@ export function evaluateSyncPlan(
     demoStrippedCount,
     localHash,
     cloudHash,
-    local: buildSyncSidePreview(localRealState, localLastModified),
-    cloud: buildSyncSidePreview(cloudState, cloudLastModified),
+    local: {
+      ...buildSyncSidePreview(localRealState, localLastModified),
+      deviceId: selfDeviceId,
+      rev: baselineRev,
+    },
+    cloud: {
+      ...buildSyncSidePreview(cloudState, cloudLastModified),
+      deviceId: remoteMeta.deviceId,
+      rev: remoteMeta.rev,
+    },
     merged: buildSyncSidePreview(mergedBuilt.nextState, mergedLastModified, {
       addedFromCloudCount: mergedBuilt.addedFromCloudCount,
       duplicateSkippedCount: mergedBuilt.duplicateSkippedCount,
     }),
     remoteRow,
     remotePayload: extracted.payload,
+    localRev: baselineRev,
+    remoteRev: remoteMeta.rev,
+    localDeviceId: selfDeviceId,
+    remoteDeviceId: remoteMeta.deviceId,
+    overlappingIds: conflictSummary.overlappingItems.map((it) => `${it.collection}:${it.id}`),
+    conflictSummary,
+    aiStatus: 'idle',
+    aiDecision: null,
   };
 
   return { kind: 'conflict', conflict };
 }
+
+// --- Privacy-Safe AI Conflict Summary & Decision Helpers ---
+// STRICTLY excludes API keys, PIN, hidden/stealth notes, attachments, and full transaction notes!
+export function buildConflictSummaryForAi(params: {
+  localState: AppDataState;
+  cloudState: AppDataState;
+  localDeviceId: string | null;
+  remoteDeviceId: string | null;
+  localRev: number;
+  remoteRev: number;
+  localLastModified: string | null;
+  cloudLastModified: string | null;
+}): SyncConflictSummaryPayload {
+  const { cleanState: local } = getNormalizedRealState(params.localState);
+  const { cleanState: cloud } = getNormalizedRealState(params.cloudState);
+
+  const countRecords = (s: AppDataState) => ({
+    wallets: s.wallets.length,
+    transactions: s.transactions.length,
+    debts: s.debts.length,
+    recurringRules: s.recurringRules.length,
+    budgets: s.budgets.length,
+    savingsGoals: s.savingsGoals.length,
+    categories: s.categories.length,
+    tags: s.tags.length,
+    templates: normalizeTemplates(s.templates).length,
+    tombstones: Object.keys(s.tombstones || {}).length,
+  });
+
+  const localCounts = countRecords(local);
+  const cloudCounts = countRecords(cloud);
+
+  const localWalletMap = computeWalletBalances(local.wallets, local.transactions);
+  const cloudWalletMap = computeWalletBalances(cloud.wallets, cloud.transactions);
+
+  const diffCollection = (
+    collection: string,
+    localArr: Array<Record<string, unknown> & { id: string }>,
+    cloudArr: Array<Record<string, unknown> & { id: string }>,
+    compareFields: string[]
+  ) => {
+    const lMap = new Map(localArr.map((x) => [x.id, x]));
+    const cMap = new Map(cloudArr.map((x) => [x.id, x]));
+    let localAdded = 0;
+    let cloudAdded = 0;
+    let editedBoth = 0;
+    const overlaps: SyncConflictOverlapItem[] = [];
+
+    for (const id of lMap.keys()) {
+      if (!cMap.has(id)) localAdded++;
+    }
+    for (const id of cMap.keys()) {
+      if (!lMap.has(id)) cloudAdded++;
+    }
+    for (const [id, lItem] of lMap.entries()) {
+      const cItem = cMap.get(id);
+      if (!cItem) continue;
+      const changedFields: string[] = [];
+      for (const f of compareFields) {
+        if (JSON.stringify(lItem[f] ?? null) !== JSON.stringify(cItem[f] ?? null)) {
+          changedFields.push(f);
+        }
+      }
+      if (changedFields.length > 0) {
+        editedBoth++;
+        if (overlaps.length < 20) {
+          overlaps.push({
+            collection,
+            id,
+            localUpdatedAt: typeof lItem.updatedAt === 'string' ? lItem.updatedAt : null,
+            cloudUpdatedAt: typeof cItem.updatedAt === 'string' ? cItem.updatedAt : null,
+            changedFields,
+            ...(collection === 'transactions' && Number.isFinite(Number(lItem.amount))
+              ? { localAmountKs: Math.round(Number(lItem.amount)) }
+              : {}),
+            ...(collection === 'transactions' && Number.isFinite(Number(cItem.amount))
+              ? { cloudAmountKs: Math.round(Number(cItem.amount)) }
+              : {}),
+          });
+        }
+      }
+    }
+    return { localAdded, cloudAdded, editedBoth, overlaps };
+  };
+
+  const txDiff = diffCollection(
+    'transactions',
+    local.transactions as unknown as Array<Record<string, unknown> & { id: string }>,
+    cloud.transactions as unknown as Array<Record<string, unknown> & { id: string }>,
+    ['type', 'amount', 'walletId', 'toWalletId', 'categoryId', 'date', 'time']
+  );
+  const debtDiff = diffCollection(
+    'debts',
+    local.debts as unknown as Array<Record<string, unknown> & { id: string }>,
+    cloud.debts as unknown as Array<Record<string, unknown> & { id: string }>,
+    ['type', 'amount', 'paidAmount', 'dueDate', 'settled']
+  );
+  const recDiff = diffCollection(
+    'recurringRules',
+    local.recurringRules as unknown as Array<Record<string, unknown> & { id: string }>,
+    cloud.recurringRules as unknown as Array<Record<string, unknown> & { id: string }>,
+    ['type', 'amount', 'walletId', 'frequency', 'nextDueDate', 'active']
+  );
+  const bgtDiff = diffCollection(
+    'budgets',
+    local.budgets as unknown as Array<Record<string, unknown> & { id: string }>,
+    cloud.budgets as unknown as Array<Record<string, unknown> & { id: string }>,
+    ['categoryId', 'monthlyLimit', 'carryOverEnabled']
+  );
+  const goalDiff = diffCollection(
+    'savingsGoals',
+    local.savingsGoals as unknown as Array<Record<string, unknown> & { id: string }>,
+    cloud.savingsGoals as unknown as Array<Record<string, unknown> & { id: string }>,
+    ['targetAmount', 'savedAmount', 'deadline']
+  );
+
+  const localAdded =
+    txDiff.localAdded + debtDiff.localAdded + recDiff.localAdded + bgtDiff.localAdded + goalDiff.localAdded;
+  const cloudAdded =
+    txDiff.cloudAdded + debtDiff.cloudAdded + recDiff.cloudAdded + bgtDiff.cloudAdded + goalDiff.cloudAdded;
+  const overlappingItems = [
+    ...txDiff.overlaps,
+    ...debtDiff.overlaps,
+    ...recDiff.overlaps,
+    ...bgtDiff.overlaps,
+    ...goalDiff.overlaps,
+  ].slice(0, 20);
+  const overlappingCount =
+    txDiff.editedBoth + debtDiff.editedBoth + recDiff.editedBoth + bgtDiff.editedBoth + goalDiff.editedBoth;
+
+  const localRealTotal =
+    localCounts.transactions + localCounts.debts + localCounts.recurringRules + localCounts.budgets + localCounts.savingsGoals;
+  const cloudRealTotal =
+    cloudCounts.transactions + cloudCounts.debts + cloudCounts.recurringRules + cloudCounts.budgets + cloudCounts.savingsGoals;
+
+  const localWalletNonZero = local.wallets.some((w) => !isWalletDemoOpening(w) && (Number(w.openingBalance) || 0) !== 0);
+  const cloudWalletNonZero = cloud.wallets.some((w) => !isWalletDemoOpening(w) && (Number(w.openingBalance) || 0) !== 0);
+
+  const localEmptyOrDemoOnly = localRealTotal === 0 && !localWalletNonZero;
+  const cloudEmptyOrDemoOnly = cloudRealTotal === 0 && !cloudWalletNonZero;
+
+  const localTime = params.localLastModified ? Date.parse(params.localLastModified) || 0 : 0;
+  const cloudTime = params.cloudLastModified ? Date.parse(params.cloudLastModified) || 0 : 0;
+
+  const localIsSupersetOfCloud = cloudAdded === 0 && overlappingCount === 0 && localAdded > 0 && localTime >= cloudTime;
+  const cloudIsSupersetOfLocal = localAdded === 0 && overlappingCount === 0 && cloudAdded > 0 && cloudTime >= localTime;
+
+  const localStats: SyncConflictSideStats = {
+    deviceId: params.localDeviceId,
+    rev: params.localRev,
+    lastModified: params.localLastModified,
+    counts: localCounts,
+    walletTotalKs: computeTotalWalletBalance(localWalletMap),
+    walletBalances: local.wallets.map((w) => ({
+      id: w.id,
+      name: w.name,
+      balanceKs: Math.round(localWalletMap[w.id] ?? 0),
+    })),
+    addedCount: localAdded,
+    editedCount: overlappingCount,
+    deletedCount: Object.keys(local.tombstones || {}).length,
+  };
+
+  const cloudStats: SyncConflictSideStats = {
+    deviceId: params.remoteDeviceId,
+    rev: params.remoteRev,
+    lastModified: params.cloudLastModified,
+    counts: cloudCounts,
+    walletTotalKs: computeTotalWalletBalance(cloudWalletMap),
+    walletBalances: cloud.wallets.map((w) => ({
+      id: w.id,
+      name: w.name,
+      balanceKs: Math.round(cloudWalletMap[w.id] ?? 0),
+    })),
+    addedCount: cloudAdded,
+    editedCount: overlappingCount,
+    deletedCount: Object.keys(cloud.tombstones || {}).length,
+  };
+
+  return {
+    local: localStats,
+    cloud: cloudStats,
+    overlappingCount,
+    overlappingItems,
+    localEmptyOrDemoOnly,
+    cloudEmptyOrDemoOnly,
+    localIsSupersetOfCloud,
+    cloudIsSupersetOfLocal,
+  };
+}
+
+export function buildDeterministicConflictFallback(
+  summary: SyncConflictSummaryPayload,
+  errorNote?: string
+): AiConflictDecision {
+  const now = new Date().toISOString();
+  if (summary.localEmptyOrDemoOnly && !summary.cloudEmptyOrDemoOnly) {
+    return {
+      decision: 'use_cloud',
+      confidence: 0.9,
+      reason_my: 'ဒီဖုန်းတွင် ကိုယ်ပိုင်စာရင်း မရှိသေးသဖြင့် Cloud ဒေတာကို ယူရန် အကြံပြုပါသည်။',
+      reason_en: 'This device has no real records yet, so Cloud data is recommended.',
+      source: 'fallback',
+      decidedAt: now,
+      ...(errorNote ? { errorNote } : {}),
+    };
+  }
+  if (summary.cloudEmptyOrDemoOnly && !summary.localEmptyOrDemoOnly) {
+    return {
+      decision: 'keep_device',
+      confidence: 0.9,
+      reason_my: 'Cloud တွင် ကိုယ်ပိုင်စာရင်း မရှိသေးသဖြင့် ဒီဖုန်းဒေတာကို ထားရှိရန် အကြံပြုပါသည်။',
+      reason_en: 'Cloud has no real records yet, so keeping this device data is recommended.',
+      source: 'fallback',
+      decidedAt: now,
+      ...(errorNote ? { errorNote } : {}),
+    };
+  }
+  if (summary.overlappingCount > 0) {
+    return {
+      decision: 'merge',
+      confidence: 0.62,
+      reason_my: `တူညီသော မှတ်တမ်း ${summary.overlappingCount} ခုကို နှစ်ဖက်လုံးပြင်ထားပါသည်။ စိတ်ချရစေရန် Merge ကို အကြံပြုပြီး ကိုယ်တိုင်စစ်ဆေးအတည်ပြုပေးပါ။`,
+      reason_en: `${summary.overlappingCount} overlapping record(s) changed on both sides. Merge is recommended — please review and confirm.`,
+      source: 'fallback',
+      decidedAt: now,
+      ...(errorNote ? { errorNote } : {}),
+    };
+  }
+  return {
+    decision: 'merge',
+    confidence: 0.78,
+    reason_my: 'နှစ်ဖက်လုံးတွင် သီးခြားမှတ်တမ်းများ ရှိနေသဖြင့် ဒေတာမပျောက်စေရန် Merge လုပ်ရန် အကြံပြုပါသည်။',
+    reason_en: 'Both sides contain unique records — Merge safely combines them without data loss.',
+    source: 'fallback',
+    decidedAt: now,
+    ...(errorNote ? { errorNote } : {}),
+  };
+}
+
+// Strict safety rule:
+// - 'merge' is the safe default and may auto-apply.
+// - Destructive decisions ('use_cloud' | 'keep_device') auto-apply ONLY when confidence >= 0.85
+//   AND one side is clearly empty/demo-only or a strict superset of the other!
+export function canAutoApplyAiDecision(
+  decision: AiConflictDecision,
+  summary?: SyncConflictSummaryPayload | null
+): boolean {
+  if (!decision) return false;
+  if (decision.decision === 'merge') {
+    return true;
+  }
+  if (decision.confidence < 0.85 || !summary) return false;
+  if (decision.decision === 'use_cloud') {
+    return Boolean(summary.localEmptyOrDemoOnly || summary.cloudIsSupersetOfLocal);
+  }
+  if (decision.decision === 'keep_device') {
+    return Boolean(summary.cloudEmptyOrDemoOnly || summary.localIsSupersetOfCloud);
+  }
+  return false;
+}
+
+export async function requestAiConflictDecision(params: {
+  summary: SyncConflictSummaryPayload;
+  language: 'my' | 'en';
+  customApiKey?: string;
+  keyMask?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<AiConflictDecision> {
+  const timeoutMs = params.timeoutMs ?? 10000;
+  const doFetch = params.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const resp = await doFetch('/api/gemini/resolve-sync-conflict', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        summary: params.summary,
+        language: params.language,
+        ...(params.customApiKey ? { customApiKey: params.customApiKey } : {}),
+      }),
+    });
+
+    const data = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!resp.ok || !data) {
+      const code = typeof data?.code === 'string' ? data.code : `HTTP_${resp.status}`;
+      const msg = typeof data?.error === 'string' ? data.error : `HTTP ${resp.status}`;
+      const err = new Error(msg) as Error & { status?: number; code?: string };
+      err.status = resp.status;
+      err.code = code;
+      throw err;
+    }
+
+    const d = data.decision;
+    const conf = Number(data.confidence);
+    if ((d !== 'merge' && d !== 'use_cloud' && d !== 'keep_device') || !Number.isFinite(conf)) {
+      return buildDeterministicConflictFallback(params.summary, 'INVALID_JSON');
+    }
+
+    return {
+      decision: d,
+      confidence: Math.max(0, Math.min(1, conf)),
+      reason_my:
+        typeof data.reason_my === 'string' && data.reason_my.trim()
+          ? data.reason_my.trim()
+          : 'ဒေတာ မပျောက်စေရန် အကြံပြုချက်အတိုင်း ရွေးချယ်ပေးပါ။',
+      reason_en:
+        typeof data.reason_en === 'string' && data.reason_en.trim()
+          ? data.reason_en.trim()
+          : 'Recommended action based on your sync summary.',
+      source: 'ai',
+      decidedAt: new Date().toISOString(),
+      model: typeof data.model === 'string' ? data.model : 'gemini-helium',
+      keyMask: params.keyMask,
+    };
+  } catch (err) {
+    const e = err as Error & { status?: number; code?: string; name?: string };
+    // Let rate-limit / invalid-key bubble up ONLY when caller wants key rotation
+    if (
+      params.customApiKey &&
+      (e.status === 429 ||
+        e.status === 401 ||
+        e.status === 403 ||
+        e.code === 'RATE_LIMIT' ||
+        e.code === 'INVALID_KEY')
+    ) {
+      throw e;
+    }
+    const note = e.name === 'AbortError' ? 'TIMEOUT_10S' : e.code || e.message || 'AI_UNAVAILABLE';
+    return buildDeterministicConflictFallback(params.summary, note);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// --- Native WebSocket Supabase Realtime Client (zero extra npm deps) ---
+export interface RealtimePresenceDevice {
+  deviceId: string;
+  deviceName?: string;
+  lastSeen: string;
+}
+
+export interface SupabaseRealtimeCallbacks {
+  onStatus: (status: 'connected' | 'connecting' | 'disconnected' | 'unavailable') => void;
+  onRemoteChange: (payload: { source: 'postgres_changes' | 'broadcast'; rev?: number; deviceId?: string; mutationId?: string }) => void;
+  onPresenceChange: (devices: RealtimePresenceDevice[]) => void;
+}
+
+export class SupabaseRealtimeClient {
+  private ws: WebSocket | null = null;
+  private refCounter = 1;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private closedManually = false;
+  private joinedPgTopic = '';
+  private joinedBcTopic = '';
+  private session: AuthSession;
+  private deviceId: string;
+  private deviceName: string;
+  private callbacks: SupabaseRealtimeCallbacks;
+  private presenceMap = new Map<string, RealtimePresenceDevice>();
+
+  constructor(
+    session: AuthSession,
+    deviceId: string,
+    deviceName: string,
+    callbacks: SupabaseRealtimeCallbacks
+  ) {
+    this.session = session;
+    this.deviceId = deviceId;
+    this.deviceName = deviceName;
+    this.callbacks = callbacks;
+  }
+
+  public updateSession(session: AuthSession): void {
+    this.session = session;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.send({
+        topic: this.joinedPgTopic,
+        event: 'access_token',
+        payload: { access_token: session.access_token },
+      });
+    }
+  }
+
+  public connect(): void {
+    if (this.closedManually) return;
+    if (typeof WebSocket === 'undefined' || !SB_URL || !SB_ANON) {
+      this.callbacks.onStatus('unavailable');
+      return;
+    }
+    this.cleanupSocket();
+    this.callbacks.onStatus('connecting');
+
+    const wsBase = SB_URL.replace(/^http/i, 'ws').replace(/\/+$/, '');
+    const url = `${wsBase}/realtime/v1/websocket?apikey=${encodeURIComponent(SB_ANON)}&vsn=1.0.0`;
+
+    try {
+      this.ws = new WebSocket(url);
+    } catch {
+      this.callbacks.onStatus('unavailable');
+      this.scheduleReconnect();
+      return;
+    }
+
+    this.joinedPgTopic = `realtime:public:${SYNC_TABLE}:${this.session.user.id}`;
+    this.joinedBcTopic = `realtime:sync_live:${this.session.user.id}`;
+
+    this.ws.onopen = () => {
+      this.reconnectAttempts = 0;
+      this.callbacks.onStatus('connected');
+
+      // 1. postgres_changes on the single user_id row in ai_studio_sync
+      this.send({
+        topic: this.joinedPgTopic,
+        event: 'phx_join',
+        payload: {
+          config: {
+            broadcast: { self: false },
+            presence: { key: this.deviceId },
+            postgres_changes: [
+              {
+                event: '*',
+                schema: 'public',
+                table: SYNC_TABLE,
+                filter: `${SYNC_ROW_KEY}=eq.${this.session.user.id}`,
+              },
+            ],
+          },
+          access_token: this.session.access_token,
+        },
+      });
+
+      // 2. Broadcast + Presence channel scoped by user id (fast <1s ping even if DB replication is toggled off)
+      this.send({
+        topic: this.joinedBcTopic,
+        event: 'phx_join',
+        payload: {
+          config: {
+            broadcast: { self: false },
+            presence: { key: this.deviceId },
+          },
+          access_token: this.session.access_token,
+        },
+      });
+
+      // Announce self presence
+      this.sendPresencePing();
+
+      this.heartbeatTimer = setInterval(() => {
+        this.send({ topic: 'phoenix', event: 'heartbeat', payload: {} });
+        this.sendPresencePing();
+      }, 25000);
+    };
+
+    this.ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(String(evt.data || '{}')) as {
+          topic?: string;
+          event?: string;
+          payload?: Record<string, unknown>;
+        };
+        if (msg.event === 'postgres_changes') {
+          this.callbacks.onRemoteChange({ source: 'postgres_changes' });
+          return;
+        }
+        if (msg.event === 'broadcast' && msg.payload) {
+          const inner = msg.payload.payload as Record<string, unknown> | undefined;
+          if (msg.payload.event === 'sync_updated' && inner) {
+            const devId = typeof inner.deviceId === 'string' ? inner.deviceId : undefined;
+            const mutId = typeof inner.mutationId === 'string' ? inner.mutationId : undefined;
+            if (devId === this.deviceId || (mutId && isLocalMutationId(mutId))) return;
+            this.callbacks.onRemoteChange({
+              source: 'broadcast',
+              rev: typeof inner.rev === 'number' ? inner.rev : undefined,
+              deviceId: devId,
+              mutationId: mutId,
+            });
+          } else if (msg.payload.event === 'device_ping' && inner && typeof inner.deviceId === 'string') {
+            this.presenceMap.set(inner.deviceId, {
+              deviceId: inner.deviceId,
+              deviceName: typeof inner.deviceName === 'string' ? inner.deviceName : undefined,
+              lastSeen: new Date().toISOString(),
+            });
+            this.emitPresence();
+          }
+          return;
+        }
+        if (msg.event === 'presence_state' && msg.payload) {
+          for (const [key, val] of Object.entries(msg.payload)) {
+            const metas = (val as { metas?: Array<Record<string, unknown>> })?.metas || [];
+            const meta = metas[0];
+            this.presenceMap.set(key, {
+              deviceId: key,
+              deviceName: typeof meta?.deviceName === 'string' ? meta.deviceName : undefined,
+              lastSeen: new Date().toISOString(),
+            });
+          }
+          this.emitPresence();
+          return;
+        }
+        if (msg.event === 'presence_diff' && msg.payload) {
+          const joins = (msg.payload.joins || {}) as Record<string, { metas?: Array<Record<string, unknown>> }>;
+          const leaves = (msg.payload.leaves || {}) as Record<string, unknown>;
+          for (const [key, val] of Object.entries(joins)) {
+            const meta = val?.metas?.[0];
+            this.presenceMap.set(key, {
+              deviceId: key,
+              deviceName: typeof meta?.deviceName === 'string' ? meta.deviceName : undefined,
+              lastSeen: new Date().toISOString(),
+            });
+          }
+          for (const key of Object.keys(leaves)) {
+            if (key !== this.deviceId) this.presenceMap.delete(key);
+          }
+          this.emitPresence();
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+
+    this.ws.onclose = () => {
+      this.clearHeartbeat();
+      if (!this.closedManually) {
+        this.callbacks.onStatus('disconnected');
+        this.scheduleReconnect();
+      }
+    };
+
+    this.ws.onerror = () => {
+      this.callbacks.onStatus('disconnected');
+    };
+  }
+
+  public broadcastSyncUpdated(meta: { rev: number; mutationId: string }): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.joinedBcTopic) return;
+    this.send({
+      topic: this.joinedBcTopic,
+      event: 'broadcast',
+      payload: {
+        type: 'broadcast',
+        event: 'sync_updated',
+        payload: {
+          deviceId: this.deviceId,
+          deviceName: this.deviceName,
+          rev: meta.rev,
+          mutationId: meta.mutationId,
+          sentAt: new Date().toISOString(),
+        },
+      },
+    });
+  }
+
+  private sendPresencePing(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.joinedBcTopic) return;
+    this.presenceMap.set(this.deviceId, {
+      deviceId: this.deviceId,
+      deviceName: this.deviceName,
+      lastSeen: new Date().toISOString(),
+    });
+    this.emitPresence();
+    this.send({
+      topic: this.joinedBcTopic,
+      event: 'presence',
+      payload: {
+        type: 'presence',
+        event: 'track',
+        payload: {
+          deviceId: this.deviceId,
+          deviceName: this.deviceName,
+          onlineAt: new Date().toISOString(),
+        },
+      },
+    });
+    this.send({
+      topic: this.joinedBcTopic,
+      event: 'broadcast',
+      payload: {
+        type: 'broadcast',
+        event: 'device_ping',
+        payload: {
+          deviceId: this.deviceId,
+          deviceName: this.deviceName,
+        },
+      },
+    });
+  }
+
+  private emitPresence(): void {
+    const cutoff = Date.now() - 90_000;
+    const list: RealtimePresenceDevice[] = [];
+    for (const [k, v] of this.presenceMap.entries()) {
+      if (k === this.deviceId || (Date.parse(v.lastSeen) || 0) >= cutoff) {
+        list.push(v);
+      } else {
+        this.presenceMap.delete(k);
+      }
+    }
+    this.callbacks.onPresenceChange(list);
+  }
+
+  private send(frame: { topic: string; event: string; payload: Record<string, unknown> }): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({ ...frame, ref: String(this.refCounter++) }));
+    } catch {
+      // ignore send errors
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closedManually || this.reconnectTimer) return;
+    const delay = Math.min(30000, 1000 * Math.pow(2, this.reconnectAttempts));
+    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 6);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
+  }
+
+  private clearHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private cleanupSocket(): void {
+    this.clearHeartbeat();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.onopen = null;
+        this.ws.onmessage = null;
+        this.ws.onclose = null;
+        this.ws.onerror = null;
+        this.ws.close();
+      } catch {
+        // ignore close errors
+      }
+      this.ws = null;
+    }
+  }
+
+  public disconnect(): void {
+    this.closedManually = true;
+    this.cleanupSocket();
+  }
+}
+
 
