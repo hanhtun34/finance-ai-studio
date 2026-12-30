@@ -160,10 +160,39 @@ export function detectWalletBrand(wallet?: { id?: string; name?: string } | null
 }
 
 /**
- * Clean flat Material 3 tonal wallet chip (no glow, no animation, no borders, no trademarked logos).
- * - KPay / KBZPay: flat KBZ blue rounded-square chip with crisp white 'K'
- * - Wave / WavePay: flat Wave yellow rounded-square chip with dark 'W'
- * - Cash / Bank / Custom: clean flat M3 tonal rounded-square Material Symbol
+ * Preserves animated wallet icons, space icons, and valid symbol keys verbatim
+ * without collapsing them to 'account_balance_wallet' during sync.
+ */
+export function preserveWalletIcon(name?: string): string {
+  const trimmed = typeof name === 'string' ? name.trim() : '';
+  if (!trimmed) return 'account_balance_wallet';
+  if (isAnimatedWalletIcon(trimmed) || isSpaceIcon(trimmed)) return trimmed;
+  return resolveMaterialSymbol(trimmed);
+}
+
+function isBrandDefaultIcon(brand: WalletBrandKind, rawIcon?: string): boolean {
+  const key = (rawIcon || '').trim();
+  if (!key) return true;
+  if (brand === 'kpay') {
+    return key === 'account_balance_wallet' || key === 'wallet' || key === 'default';
+  }
+  if (brand === 'wave') {
+    return key === 'smartphone' || key === 'account_balance_wallet' || key === 'wallet' || key === 'default';
+  }
+  if (brand === 'cash') {
+    return key === 'payments' || key === 'banknote' || key === 'account_balance_wallet' || key === 'wallet' || key === 'default';
+  }
+  if (brand === 'bank') {
+    return key === 'account_balance' || key === 'landmark' || key === 'account_balance_wallet' || key === 'wallet' || key === 'default';
+  }
+  return false;
+}
+
+/**
+ * Clean flat Material 3 tonal wallet chip.
+ * - Animated wallet icons & explicitly selected custom icons ALWAYS take precedence.
+ * - KPay / KBZPay ('K'), Wave / WavePay ('W'), Cash ('payments'), Bank ('account_balance')
+ *   are used ONLY when wallet.icon is empty or still set to its brand default.
  */
 export const WalletIconChip: React.FC<{
   wallet?: { id?: string; name?: string; icon?: string; color?: string } | null;
@@ -172,10 +201,10 @@ export const WalletIconChip: React.FC<{
   iconSize?: number;
   filled?: boolean;
 }> = ({ wallet, sizeClass = 'h-10 w-10', roundedClass = 'rounded-2xl', iconSize = 22, filled = false }) => {
-  const rawIcon = wallet?.icon;
+  const rawIcon = wallet?.icon?.trim();
   const color = wallet?.color || '#22D3EE';
 
-  // Opt-in animated wallet icon (takes precedence ONLY when explicitly selected)
+  // 1. Opt-in animated wallet icon ALWAYS takes precedence
   if (isAnimatedWalletIcon(rawIcon)) {
     const meta = getAnimatedWalletIconMeta(rawIcon);
     const bg = meta?.selfColoredChip ? meta.chipBg : `${color}24`;
@@ -194,10 +223,11 @@ export const WalletIconChip: React.FC<{
   }
 
   const brand = detectWalletBrand(wallet);
+  const useBrandDefault = brand !== 'custom' && isBrandDefaultIcon(brand, rawIcon);
   const letterSizeClass =
     iconSize >= 22 ? 'text-base' : iconSize >= 20 ? 'text-[15px]' : iconSize <= 14 ? 'text-[11px]' : 'text-sm';
 
-  if (brand === 'kpay') {
+  if (useBrandDefault && brand === 'kpay') {
     return (
       <div
         className={`${sizeClass} ${roundedClass} flex items-center justify-center shrink-0 font-extrabold ${letterSizeClass} leading-none select-none`}
@@ -209,7 +239,7 @@ export const WalletIconChip: React.FC<{
     );
   }
 
-  if (brand === 'wave') {
+  if (useBrandDefault && brand === 'wave') {
     return (
       <div
         className={`${sizeClass} ${roundedClass} flex items-center justify-center shrink-0 font-extrabold ${letterSizeClass} leading-none select-none`}
@@ -222,11 +252,13 @@ export const WalletIconChip: React.FC<{
   }
 
   const resolvedIcon =
-    brand === 'cash'
+    !useBrandDefault && rawIcon
+      ? rawIcon
+      : brand === 'cash'
       ? 'payments'
       : brand === 'bank'
       ? 'account_balance'
-      : wallet?.icon || 'account_balance_wallet';
+      : rawIcon || 'account_balance_wallet';
 
   return (
     <div

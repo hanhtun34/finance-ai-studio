@@ -17,11 +17,14 @@ import {
   ReferenceLine,
 } from 'recharts';
 import { useFinance } from '../context/FinanceContext';
-import { addDays, formatCompactKs, formatMoney, getAmountToneClass, MYANMAR_MONTHS_SHORT, todayDateStr } from '../utils/format';
+import { addDays, computeUniformKsAxis, formatMoney, getAmountToneClass, MYANMAR_MONTHS_SHORT, todayDateStr } from '../utils/format';
 import { getPeriodRange, isDateInRange, shiftPeriodAnchor } from '../utils/period';
+import { exportMonthlyPeriodToCsv, triggerFileDownload } from '../utils/importExport';
+import { formatOriginalCurrency } from '../utils/currency';
 import { PeriodSwitcher } from './SharedFinance';
 import { MSym } from './MSym';
 import { getText } from '../i18n/translations';
+import { getEffectiveAiGoals, NOVA_TONE_PRESETS } from '../utils/aiMemory';
 
 const EN_MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -45,6 +48,9 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
     periodExpense,
     prevPeriodIncome,
     prevPeriodExpense,
+    aiMemory,
+    aiMemoryActive,
+    showSnackbar,
   } = useFinance();
 
   const fmtMoney = (n: number, signed = false) => formatMoney(n, lang, signed);
@@ -104,15 +110,37 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
     [data.wallets, walletBalances]
   );
 
-  const walletDomain = useMemo<[number, number]>(() => {
-    const vals = walletDistData.map((w) => w.balance);
-    const minV = Math.min(0, ...vals);
-    const maxV = Math.max(0, ...vals);
-    if (minV === 0 && maxV === 0) return [0, 1000];
-    const span = Math.max(1000, maxV - minV);
-    const pad = Math.round(span * 0.12);
-    return [minV < 0 ? minV - pad : 0, maxV > 0 ? maxV + pad : 0];
-  }, [walletDistData]);
+  const walletAxis = useMemo(
+    () => computeUniformKsAxis(walletDistData.map((w) => w.balance), 5),
+    [walletDistData]
+  );
+
+  const periodTransactions = useMemo(
+    () =>
+      data.transactions
+        .filter((tx) => isDateInRange(tx.date, currentPeriod))
+        .sort((a, b) => (a.date === b.date ? (a.time || '').localeCompare(b.time || '') : a.date.localeCompare(b.date))),
+    [data.transactions, currentPeriod]
+  );
+
+  const handleExportMonthlyCsv = () => {
+    const csv = exportMonthlyPeriodToCsv(data, currentPeriod);
+    const safeStart = currentPeriod.startDate.replace(/[^0-9-]/g, '');
+    const safeEnd = currentPeriod.endDate.replace(/[^0-9-]/g, '');
+    triggerFileDownload(csv, `ngwesayin-report-${safeStart}-to-${safeEnd}.csv`, 'text/csv;charset=utf-8;');
+    showSnackbar(
+      lang === 'en'
+        ? `Exported ${periodTransactions.length} entries as CSV`
+        : `${currentPeriod.label} စာရင်း ${periodTransactions.length} ခုကို CSV ထုတ်ယူပြီးပါပြီ`,
+      'success'
+    );
+  };
+
+  const handleExportMonthlyPdf = () => {
+    if (typeof window !== 'undefined' && typeof window.print === 'function') {
+      window.print();
+    }
+  };
 
   // 4. Daily Income & Expense Trend (continuous days inside Current Period; missing days = 0)
   const dailyTrendData = useMemo(() => {
@@ -164,6 +192,29 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
     return points;
   }, [data.transactions, data.settings.salaryDay, data.settings.useSalaryPeriod, netWorth, lang, today]);
 
+  const monthlyBarAxis = useMemo(
+    () =>
+      computeUniformKsAxis(
+        monthlyBarData.flatMap((d) => [d.income, d.expense]),
+        5
+      ),
+    [monthlyBarData]
+  );
+
+  const netWorthAxis = useMemo(
+    () => computeUniformKsAxis(netWorthTrendData.map((d) => d.netWorth), 5),
+    [netWorthTrendData]
+  );
+
+  const dailyTrendAxis = useMemo(
+    () =>
+      computeUniformKsAxis(
+        dailyTrendData.flatMap((d) => [d.income, d.expense]),
+        5
+      ),
+    [dailyTrendData]
+  );
+
   const totalCatExp = categoryData.reduce((s, c) => s + c.value, 0);
   const netCurr = periodIncome - periodExpense;
   const netPrev = prevPeriodIncome - prevPeriodExpense;
@@ -177,18 +228,98 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 no-print">
         <h1 className="text-lg font-bold text-[#E8EFF8]">{getText(lang, 'reportsTitle')}</h1>
-        <button
-          type="button"
-          onClick={onOpenForecast}
-          className="min-h-[38px] px-3 rounded-2xl bg-cyan-400/15 border border-cyan-400/30 text-cyan-200 text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
-        >
-          <MSym name="trending_up" size={16} /> {getText(lang, 'forecast')} <MSym name="chevron_right" size={16} />
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleExportMonthlyCsv}
+            className="min-h-[44px] px-3 rounded-2xl bg-[#0F1A2E] border border-slate-400/20 text-[#E8EFF8] hover:border-cyan-400/45 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            aria-label={lang === 'en' ? 'Export monthly CSV' : 'လစဉ် CSV ထုတ်ယူမည်'}
+          >
+            <MSym name="download" size={16} className="text-emerald-400" />
+            CSV
+          </button>
+          <button
+            type="button"
+            onClick={handleExportMonthlyPdf}
+            className="min-h-[44px] px-3 rounded-2xl bg-[#0F1A2E] border border-slate-400/20 text-[#E8EFF8] hover:border-cyan-400/45 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            aria-label={lang === 'en' ? 'Print or save monthly PDF' : 'လစဉ် PDF ထုတ်ယူမည်'}
+          >
+            <MSym name="picture_as_pdf" size={16} className="text-rose-400" />
+            PDF
+          </button>
+          <button
+            type="button"
+            onClick={onOpenForecast}
+            className="min-h-[44px] px-3 rounded-2xl bg-cyan-400/15 border border-cyan-400/30 text-cyan-200 text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
+          >
+            <MSym name="trending_up" size={16} /> {getText(lang, 'forecast')} <MSym name="chevron_right" size={16} />
+          </button>
+        </div>
       </div>
 
-      <PeriodSwitcher compact />
+      {/* Print-only executive header & monthly transaction summary for crisp PDF export */}
+      <div className="hidden print:block print-report-sheet text-black bg-white space-y-4">
+        <div className="border-b-2 border-slate-800 pb-3">
+          <h1 className="text-xl font-bold text-slate-900">
+            {lang === 'en' ? 'Ngwesayin Monthly Report' : 'ငွေစာရင်း လစဉ် အစီရင်ခံစာ'}
+          </h1>
+          <p className="text-xs text-slate-700 mt-1">
+            {currentPeriod.label} ({currentPeriod.startDate} ~ {currentPeriod.endDate})
+          </p>
+        </div>
+        <div className="grid grid-cols-3 gap-3 text-xs">
+          <div className="border border-slate-300 rounded-lg p-2.5">
+            <div className="text-slate-600">{lang === 'en' ? 'Income' : 'စုစုပေါင်း ဝင်ငွေ'}</div>
+            <div className="text-sm font-bold text-emerald-700 mt-0.5">{fmtMoney(periodIncome)}</div>
+          </div>
+          <div className="border border-slate-300 rounded-lg p-2.5">
+            <div className="text-slate-600">{lang === 'en' ? 'Expense' : 'စုစုပေါင်း ထွက်ငွေ'}</div>
+            <div className="text-sm font-bold text-rose-700 mt-0.5">{fmtMoney(periodExpense)}</div>
+          </div>
+          <div className="border border-slate-300 rounded-lg p-2.5">
+            <div className="text-slate-600">{lang === 'en' ? 'Net Balance' : 'အသားတင် လက်ကျန်'}</div>
+            <div className="text-sm font-bold text-slate-900 mt-0.5">{fmtMoney(netCurr, true)}</div>
+          </div>
+        </div>
+        {periodTransactions.length > 0 && (
+          <table className="w-full border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-slate-400 text-left">
+                <th className="py-1.5 pr-2">{lang === 'en' ? 'Date' : 'ရက်စွဲ'}</th>
+                <th className="py-1.5 pr-2">{lang === 'en' ? 'Type' : 'အမျိုးအစား'}</th>
+                <th className="py-1.5 pr-2">{lang === 'en' ? 'Wallet' : 'ပိုက်ဆံအိတ်'}</th>
+                <th className="py-1.5 pr-2">{lang === 'en' ? 'Note' : 'မှတ်ချက်'}</th>
+                <th className="py-1.5 text-right">{lang === 'en' ? 'Amount (MMK)' : 'ပမာဏ (ကျပ်)'}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {periodTransactions.slice(0, 120).map((tx) => {
+                const wName = data.wallets.find((w) => w.id === tx.walletId)?.name || '';
+                const cName = tx.categoryId ? data.categories.find((c) => c.id === tx.categoryId)?.name || '' : '';
+                const isFx = tx.currency && tx.currency !== 'MMK' && tx.originalAmount;
+                return (
+                  <tr key={tx.id} className="border-b border-slate-200">
+                    <td className="py-1 pr-2 whitespace-nowrap">{tx.date}</td>
+                    <td className="py-1 pr-2">{tx.type === 'income' ? (lang === 'en' ? 'Income' : 'ဝင်ငွေ') : tx.type === 'expense' ? (lang === 'en' ? 'Expense' : 'ထွက်ငွေ') : (lang === 'en' ? 'Transfer' : 'လွှဲပြောင်း')}</td>
+                    <td className="py-1 pr-2">{wName}</td>
+                    <td className="py-1 pr-2">{tx.note || cName || '—'}</td>
+                    <td className="py-1 text-right whitespace-nowrap">
+                      {fmtMoney(tx.amount)}
+                      {isFx ? ` (${formatOriginalCurrency(tx.originalAmount!, tx.currency!)})` : ''}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      <div className="no-print">
+        <PeriodSwitcher compact />
+      </div>
 
       {/* Period Comparison */}
       <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -227,10 +358,95 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
         </div>
       </section>
 
+      {/* Personalized General Advisor Card (active only when logged in AND AI Memory is enabled) */}
+      {aiMemoryActive && (() => {
+        const toneMeta = NOVA_TONE_PRESETS.find((t) => t.id === aiMemory.novaTone) || NOVA_TONE_PRESETS[0];
+        const goals = getEffectiveAiGoals(aiMemory, data.savingsGoals);
+        const topCat = categoryData[0];
+        const savingsRate = periodIncome > 0 ? Math.round((netCurr / periodIncome) * 100) : 0;
+        const adviceText = (() => {
+          if (aiMemory.novaTone === 'strict_saver') {
+            if (netCurr < 0) {
+              return lang === 'en'
+                ? `Overspent by ${fmtMoney(Math.abs(netCurr))}. Cut non-essential spending${topCat ? ` (top: ${topCat.name})` : ''} immediately.`
+                : `ယခုကာလတွင် ${fmtMoney(Math.abs(netCurr))} အနုတ်ဖြစ်နေပါသည်။ ${topCat ? `အများဆုံးသုံးထားသော ${topCat.name} နှင့် ` : ''}မလိုအပ်သော အသုံးစရိတ်များကို ချက်ချင်းလျှော့ပါ။`;
+            }
+            return lang === 'en'
+              ? `Savings rate is ${savingsRate}%. Target 25%+${topCat ? ` by trimming ${topCat.name}` : ''}.`
+              : `လက်ရှိ စုငွေရာခိုင်နှုန်း ${savingsRate}% ရှိပါသည်။ ${topCat ? `${topCat.name} ကို ထိန်းသိမ်းပြီး ` : ''}အနည်းဆုံး 25%+ စုနိုင်အောင် ကြိုးစားပါ။`;
+          }
+          if (aiMemory.novaTone === 'concise') {
+            return lang === 'en'
+              ? `Net: ${fmtMoney(netCurr, true)} (${savingsRate}%) · Top: ${topCat ? `${topCat.name} ${fmtMoney(topCat.value)}` : '—'}`
+              : `အသားတင်: ${fmtMoney(netCurr, true)} (${savingsRate}%) · အများဆုံး: ${topCat ? `${topCat.name} (${fmtMoney(topCat.value)})` : '—'}`;
+          }
+          if (netCurr >= 0) {
+            return lang === 'en'
+              ? `Great work! You saved ${fmtMoney(netCurr)} (${savingsRate}% of income)${topCat ? `, with ${topCat.name} as your top category.` : '.'}`
+              : `ကောင်းမွန်ပါသည် — ယခုကာလတွင် ${fmtMoney(netCurr)} (${savingsRate}%) စုနိုင်ပါသည်။${topCat ? ` အများဆုံးသုံးထားသော အမျိုးအစားမှာ ${topCat.name} ဖြစ်ပါသည်။` : ''}`;
+          }
+          return lang === 'en'
+            ? `Expenses are above income by ${fmtMoney(Math.abs(netCurr))}.${topCat ? ` Consider reviewing ${topCat.name} gently this week.` : ' Review your upcoming bills to rebalance.'}`
+            : `ယခုကာလ အသုံးစရိတ်က ဝင်ငွေထက် ${fmtMoney(Math.abs(netCurr))} ပိုများနေပါသည်။${topCat ? ` ${topCat.name} အသုံးစရိတ်ကို နည်းနည်းပြန်စစ်ကြည့်ရန် အကြံပြုပါသည်။` : ''}`;
+        })();
+        return (
+          <section className="rounded-[24px] bg-gradient-to-r from-[#112441] to-[#0F1A2E] border border-cyan-400/25 p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="h-9 w-9 rounded-xl bg-cyan-400/15 text-cyan-300 flex items-center justify-center shrink-0">
+                  <MSym name="auto_awesome" size={19} />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-[#E8EFF8] truncate">
+                    {lang === 'en' ? 'General Advisor Insight' : 'အထွေထွေ အကြံပေးချက်'}
+                  </div>
+                  <div className="text-xs text-cyan-300/90">
+                    {lang === 'en' ? toneMeta.labelEn : toneMeta.labelMy}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenForecast}
+                className="min-h-[36px] px-3 rounded-xl bg-[#16243D] border border-cyan-400/25 text-xs font-medium text-cyan-200 hover:bg-[#1D2E4D] shrink-0"
+              >
+                {lang === 'en' ? 'Forecast' : 'ခန့်မှန်းချက်'}
+              </button>
+            </div>
+            <p className="text-xs text-[#E8EFF8] leading-relaxed break-words">{adviceText}</p>
+            {aiMemory.customInstruction && (
+              <div className="text-xs text-[#9BB0C9] rounded-xl bg-[#0B1426] border border-slate-400/12 px-3 py-2 break-words">
+                <span className="text-cyan-300 font-medium">{lang === 'en' ? 'Instruction: ' : 'ညွှန်ကြားချက်: '}</span>
+                {aiMemory.customInstruction}
+              </div>
+            )}
+            {goals.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {goals.slice(0, 4).map((g) => (
+                  <span
+                    key={g}
+                    className="inline-flex items-center px-2.5 py-1 rounded-xl bg-cyan-400/10 border border-cyan-400/20 text-xs text-cyan-100 break-words max-w-full"
+                  >
+                    {g}
+                  </span>
+                ))}
+              </div>
+            )}
+          </section>
+        );
+      })()}
+
       {/* Monthly Income vs Expense Bar Chart */}
       <section className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-4 sm:p-5 overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-          <h2 className="text-sm font-semibold text-[#E8EFF8]">{getText(lang, 'monthlyBarTitle')}</h2>
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <h2 className="text-sm font-semibold text-[#E8EFF8]">{getText(lang, 'monthlyBarTitle')}</h2>
+            {(lang === 'en' ? monthlyBarAxis.suffixEn : monthlyBarAxis.suffixMy) && (
+              <span className="text-xs text-[#9BB0C9] tabular-nums shrink-0">
+                {lang === 'en' ? `(${monthlyBarAxis.suffixEn})` : `(${monthlyBarAxis.suffixMy})`}
+              </span>
+            )}
+          </div>
           <div className="flex items-center gap-3 text-xs text-[#CBD5E1] shrink-0">
             <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
               <span className="w-2.5 h-2.5 rounded-xs inline-block" style={{ backgroundColor: 'var(--income)' }} />
@@ -244,10 +460,18 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
         </div>
         <div className="h-[220px] w-full min-w-0">
           <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={monthlyBarData} margin={{ top: 8, right: 6, left: -12, bottom: 0 }}>
+            <BarChart data={monthlyBarData} margin={{ top: 8, right: 16, left: 8, bottom: 4 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" vertical={false} />
-              <XAxis dataKey="label" interval={0} tick={{ fill: 'var(--chart-axis)', fontSize: 11 }} axisLine={false} tickLine={false} />
-              <YAxis tickFormatter={(v) => formatCompactKs(Number(v))} tick={{ fill: 'var(--chart-axis)', fontSize: 10 }} axisLine={false} tickLine={false} />
+              <XAxis dataKey="label" interval={0} padding={{ left: 10, right: 10 }} tick={{ fill: 'var(--chart-axis)', fontSize: 12, fontFamily: 'var(--font-sans)' }} axisLine={false} tickLine={false} />
+              <YAxis
+                width={62}
+                domain={monthlyBarAxis.domain}
+                ticks={monthlyBarAxis.ticks}
+                tickFormatter={(v) => monthlyBarAxis.formatTick(Number(v), lang)}
+                tick={{ fill: 'var(--chart-axis)', fontSize: 12 }}
+                axisLine={false}
+                tickLine={false}
+              />
               <Tooltip contentStyle={TooltipStyle} itemStyle={{ color: 'var(--text-primary)' }} labelStyle={{ color: 'var(--text-secondary)' }} formatter={(val) => fmtMoney(Number(val))} />
               <Bar dataKey="income" name={getText(lang, 'income')} fill="var(--income)" radius={[6, 6, 0, 0]} maxBarSize={24} />
               <Bar dataKey="expense" name={getText(lang, 'expense')} fill="var(--expense)" radius={[6, 6, 0, 0]} maxBarSize={24} />
@@ -258,13 +482,20 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
 
       {/* 6-Month Net Worth Trend */}
       <section className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-4 sm:p-5 overflow-hidden">
-        <div className="flex items-center justify-between gap-2 mb-3">
-          <h2 className="text-sm font-semibold text-[#E8EFF8] min-w-0">{getText(lang, 'netWorthTrendTitle')}</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <h2 className="text-sm font-semibold text-[#E8EFF8] min-w-0">{getText(lang, 'netWorthTrendTitle')}</h2>
+            {(lang === 'en' ? netWorthAxis.suffixEn : netWorthAxis.suffixMy) && (
+              <span className="text-xs text-[#9BB0C9] tabular-nums shrink-0">
+                {lang === 'en' ? `(${netWorthAxis.suffixEn})` : `(${netWorthAxis.suffixMy})`}
+              </span>
+            )}
+          </div>
           <span className={`text-xs font-bold tabular-nums shrink-0 ${getAmountToneClass(netWorth, 'text-cyan-300', 'text-[#CBD5E1]')}`}>{fmtMoney(netWorth)}</span>
         </div>
         <div className="h-[205px] w-full min-w-0">
           <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={netWorthTrendData} margin={{ top: 10, right: 10, left: -12, bottom: 2 }}>
+            <AreaChart data={netWorthTrendData} margin={{ top: 10, right: 18, left: 8, bottom: 4 }}>
               <defs>
                 <linearGradient id="reportNwGrad" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor="var(--accent)" stopOpacity={0.35} />
@@ -272,8 +503,16 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
                 </linearGradient>
               </defs>
               <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" vertical={false} />
-              <XAxis dataKey="month" interval={0} tick={{ fill: 'var(--chart-axis)', fontSize: 11 }} axisLine={false} tickLine={false} />
-              <YAxis tickFormatter={(v) => formatCompactKs(Number(v))} tick={{ fill: 'var(--chart-axis)', fontSize: 10 }} axisLine={false} tickLine={false} />
+              <XAxis dataKey="month" interval={0} padding={{ left: 14, right: 14 }} tick={{ fill: 'var(--chart-axis)', fontSize: 12, fontFamily: 'var(--font-sans)' }} axisLine={false} tickLine={false} />
+              <YAxis
+                width={62}
+                domain={netWorthAxis.domain}
+                ticks={netWorthAxis.ticks}
+                tickFormatter={(v) => netWorthAxis.formatTick(Number(v), lang)}
+                tick={{ fill: 'var(--chart-axis)', fontSize: 12 }}
+                axisLine={false}
+                tickLine={false}
+              />
               <ReferenceLine y={0} stroke="var(--chart-axis)" strokeOpacity={0.45} strokeDasharray="3 3" />
               <Tooltip contentStyle={TooltipStyle} itemStyle={{ color: 'var(--text-primary)' }} labelStyle={{ color: 'var(--text-secondary)' }} formatter={(val) => fmtMoney(Number(val))} />
               <Area
@@ -367,7 +606,14 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
       {/* Trend Line + Wallet Distribution */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <section className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-4 sm:p-5 overflow-hidden">
-          <h2 className="text-sm font-semibold text-[#E8EFF8] mb-3">{getText(lang, 'dailyTrendTitle')}</h2>
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <h2 className="text-sm font-semibold text-[#E8EFF8]">{getText(lang, 'dailyTrendTitle')}</h2>
+            {(lang === 'en' ? dailyTrendAxis.suffixEn : dailyTrendAxis.suffixMy) && (
+              <span className="text-xs text-[#9BB0C9] tabular-nums shrink-0">
+                {lang === 'en' ? `Unit: ${dailyTrendAxis.suffixEn}` : `ယူနစ်: ${dailyTrendAxis.suffixMy}`}
+              </span>
+            )}
+          </div>
           {dailyTrendData.length === 0 ? (
             <p className="text-xs text-[#9BB0C9] py-12 text-center">
               {lang === 'en' ? 'No data yet.' : 'မှတ်တမ်း မရှိသေးပါ။'}
@@ -375,10 +621,18 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
           ) : (
             <div className="h-[210px] w-full min-w-0">
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={dailyTrendData} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
+                <LineChart data={dailyTrendData} margin={{ top: 8, right: 16, left: 8, bottom: 4 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" vertical={false} />
-                  <XAxis dataKey="day" minTickGap={14} tick={{ fill: 'var(--chart-axis)', fontSize: 10 }} axisLine={false} tickLine={false} />
-                  <YAxis tickFormatter={(v) => formatCompactKs(Number(v))} tick={{ fill: 'var(--chart-axis)', fontSize: 10 }} axisLine={false} tickLine={false} />
+                  <XAxis dataKey="day" minTickGap={14} padding={{ left: 12, right: 12 }} tick={{ fill: 'var(--chart-axis)', fontSize: 12, fontFamily: 'var(--font-sans)' }} axisLine={false} tickLine={false} />
+                  <YAxis
+                    width={62}
+                    domain={dailyTrendAxis.domain}
+                    ticks={dailyTrendAxis.ticks}
+                    tickFormatter={(v) => dailyTrendAxis.formatTick(Number(v), lang)}
+                    tick={{ fill: 'var(--chart-axis)', fontSize: 12 }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
                   <Tooltip contentStyle={TooltipStyle} itemStyle={{ color: 'var(--text-primary)' }} labelStyle={{ color: 'var(--text-secondary)' }} formatter={(val) => fmtMoney(Number(val))} />
                   <Line type="monotone" dataKey="income" name={getText(lang, 'income')} stroke="var(--income)" strokeWidth={2.5} dot={{ r: 2 }} activeDot={{ r: 4 }} />
                   <Line type="monotone" dataKey="expense" name={getText(lang, 'expense')} stroke="var(--expense)" strokeWidth={2.5} dot={{ r: 2 }} activeDot={{ r: 4 }} />
@@ -389,25 +643,33 @@ export const ReportsView: React.FC<{ onOpenForecast: () => void }> = ({ onOpenFo
         </section>
 
         <section className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-4 sm:p-5 overflow-hidden">
-          <h2 className="text-sm font-semibold text-[#E8EFF8] mb-3">{getText(lang, 'walletDistTitle')}</h2>
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <h2 className="text-sm font-semibold text-[#E8EFF8]">{getText(lang, 'walletDistTitle')}</h2>
+            {(lang === 'en' ? walletAxis.suffixEn : walletAxis.suffixMy) && (
+              <span className="text-xs text-[#9BB0C9] tabular-nums shrink-0">
+                {lang === 'en' ? `Unit: ${walletAxis.suffixEn}` : `ယူနစ်: ${walletAxis.suffixMy}`}
+              </span>
+            )}
+          </div>
           <div className="h-[220px] w-full min-w-0">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={walletDistData} layout="vertical" margin={{ top: 4, right: 12, left: 0, bottom: 0 }}>
+              <BarChart data={walletDistData} layout="vertical" margin={{ top: 4, right: 24, left: 8, bottom: 4 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" horizontal={false} />
                 <XAxis
                   type="number"
-                  domain={walletDomain}
-                  allowDecimals={false}
-                  tickFormatter={(v) => (Number(v) === 0 ? '0' : formatCompactKs(Number(v)))}
-                  tick={{ fill: 'var(--chart-axis)', fontSize: 11 }}
+                  domain={walletAxis.domain}
+                  ticks={walletAxis.ticks}
+                  padding={{ left: 8, right: 12 }}
+                  tickFormatter={(v) => walletAxis.formatTick(Number(v), lang)}
+                  tick={{ fill: 'var(--chart-axis)', fontSize: 12, fontFamily: 'var(--font-sans)' }}
                   axisLine={false}
                   tickLine={false}
                 />
                 <YAxis
                   type="category"
                   dataKey="name"
-                  width={76}
-                  tick={{ fill: 'var(--text-primary)', fontSize: 11 }}
+                  width={80}
+                  tick={{ fill: 'var(--text-primary)', fontSize: 12 }}
                   axisLine={false}
                   tickLine={false}
                 />

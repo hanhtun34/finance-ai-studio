@@ -1,4 +1,4 @@
-import { isValidThemeId } from './themes';
+import { isRecognizedThemeId, normalizeThemeId } from './themes';
 import { isValidAppIconId } from './appIcons';
 import {
   AiConflictDecision,
@@ -21,7 +21,7 @@ import {
   Wallet,
 } from '../types';
 import { computeTotalWalletBalance, computeWalletBalances } from './accounting';
-import { resolveMaterialSymbol } from './icons';
+import { preserveWalletIcon } from './icons';
 import {
   dedupeCanonicalWallets,
   EMPTY_DEFAULT_WALLETS,
@@ -38,6 +38,14 @@ import {
   normalizeEntryMemory,
   normalizeTemplates,
 } from './entryHelpers';
+import { isValidAvatarType, resolveNewestAvatar, type SavedAvatarPreference } from './avatarStorage';
+import {
+  createDefaultAiMemory,
+  mergeAiMemoryLww,
+  sanitizeAiMemory,
+  sanitizeCloudAiMemory,
+  type CloudAiMemoryPayload,
+} from './aiMemory';
 
 const ENV_SB_URL = (import.meta.env?.VITE_SUPABASE_URL || '').trim();
 const ENV_SB_ANON = (import.meta.env?.VITE_SUPABASE_ANON_KEY || '').trim();
@@ -58,6 +66,23 @@ export function getSupabaseConfigStatus(): {
     usingEnv: Boolean(ENV_SB_URL && ENV_SB_ANON),
     missingKeys,
   };
+}
+
+export function isValidAuthSession(session: AuthSession | null | undefined): session is AuthSession {
+  return Boolean(
+    session &&
+      typeof session.access_token === 'string' &&
+      session.access_token.trim().length > 0 &&
+      session.user &&
+      typeof session.user.id === 'string' &&
+      session.user.id.trim().length > 0
+  );
+}
+
+export function canPerformAuthenticatedSync(
+  session: AuthSession | null | undefined
+): session is AuthSession {
+  return getSupabaseConfigStatus().configured && isValidAuthSession(session);
 }
 
 export const SB_SESSION_KEY = 'ngweSyncSession';
@@ -92,6 +117,7 @@ export interface FinanceWebV1Envelope {
       avatarAnimatedId?: AnimatedAvatarId;
       avatarColor?: string;
       avatarPhotoDataUrl?: string;
+      avatarUpdatedAt?: string;
       themeId?: string;
       appIconId?: string;
     };
@@ -107,6 +133,8 @@ export interface FinanceWebV1Envelope {
       created: number;
       updatedAt?: string;
       note: string;
+      transactionNo?: string;
+      txNo?: string;
       tags?: string[];
       time?: string;
       recurringId?: string;
@@ -120,9 +148,13 @@ export interface FinanceWebV1Envelope {
       name: string;
       amount: number;
       paid: number;
+      date?: string;
       dueDate?: string;
       due?: string;
       note?: string;
+      wallet?: string;
+      linkedTxId?: string;
+      transactionNo?: string;
       settled?: boolean;
       updatedAt?: string;
       _ts?: number;
@@ -154,6 +186,7 @@ export interface FinanceWebV1Envelope {
     savingsGoals?: AppDataState['savingsGoals'];
     templates?: AppDataState['templates'];
     entryMemory?: AppDataState['entryMemory'];
+    aiMemory?: CloudAiMemoryPayload;
     tombstones?: SyncTombstones;
   };
 }
@@ -180,6 +213,7 @@ const LEGACY_CATEGORY_ALIASES: Record<string, string> = {
   'အကြွေးပြန်ဆပ်': 'c_debt_repay',
   'အကြွေးဆပ်ခြင်း': 'c_debt_repay',
   'ငွေချေးပေးခြင်း': 'c_lend',
+  'ငွေချေးယူခြင်း': 'c_borrow',
   'အခြား': 'c_other_exp',
   'အထွေထွေ': 'c_other_exp',
 };
@@ -390,6 +424,18 @@ export function classifySyncError(err: unknown, lang: 'my' | 'en'): {
     };
   }
   if (
+    (typeof status === 'number' && status >= 500) ||
+    /\b50[0234]\b|internal server error|bad gateway|service unavailable|gateway timeout/i.test(raw)
+  ) {
+    return {
+      reason: 'server',
+      message:
+        lang === 'en'
+          ? `Cloud server error (${raw || `HTTP ${status || 500}`}). Your data is safe locally — please retry shortly.`
+          : `Cloud ဆာဗာ ယာယီအမှား ဖြစ်နေပါသည် (${raw || `HTTP ${status || 500}`})။ စက်တွင်းဒေတာ လုံခြုံနေပါသည် — ခဏအကြာ ပြန်လည်ကြိုးစားပါ။`,
+    };
+  }
+  if (
     code === 'SYNC_NETWORK' ||
     /failed to fetch|networkerror|network request failed|load failed|timeout|abort|econnrefused|offline/i.test(raw)
   ) {
@@ -397,8 +443,8 @@ export function classifySyncError(err: unknown, lang: 'my' | 'en'): {
       reason: 'network',
       message:
         lang === 'en'
-          ? `Network connection failed (${raw || 'offline'}). Check internet and retry.`
-          : `အင်တာနက် / ကွန်ရက် ချိတ်ဆက်မှု မအောင်မြင်ပါ (${raw || 'offline'})။ ပြန်လည်ကြိုးစားပါ။`,
+          ? `Offline or network connection failed (${raw || 'offline'}). Your real changes are saved safely — check internet and retry.`
+          : `အော့ဖ်လိုင်း / အင်တာနက် ချိတ်ဆက်မှု မအောင်မြင်ပါ (${raw || 'offline'})။ ပြောင်းလဲမှုများ စက်တွင်းတွင် လုံခြုံနေပါသည် — အင်တာနက်စစ်ပြီး ပြန်လည်ကြိုးစားပါ။`,
     };
   }
   if (code === 'SYNC_NOT_FOUND' || /not_found|no finance_web_v1/i.test(raw)) {
@@ -433,6 +479,14 @@ async function sbFetch(path: string, session: AuthSession | null, opts: RequestI
     ) as Error & { code?: string };
     cfgErr.code = 'SYNC_CONFIG';
     throw cfgErr;
+  }
+  const isAuthEndpoint = path.startsWith('/auth/v1/');
+  if (!isAuthEndpoint && !isValidAuthSession(session)) {
+    const authErr = new Error(
+      'Authenticated session required for Supabase sync.'
+    ) as Error & { code?: string };
+    authErr.code = 'SYNC_AUTH_REQUIRED';
+    throw authErr;
   }
   const headers: Record<string, string> = {
     apikey: SB_ANON,
@@ -751,18 +805,21 @@ export function toFinanceWebV1Envelope(
         state.settings.syncAccountName ||
         state.settings.syncAccountEmail?.split('@')[0] ||
         'User',
-      avatarType: state.settings.avatarType || 'animated',
-      avatarIcon: state.settings.avatarIcon || 'wallet',
-      avatarAnimatedId: state.settings.avatarAnimatedId || 'coin',
-      avatarColor: state.settings.avatarColor || '#22D3EE',
-      ...(state.settings.themeId && isValidThemeId(state.settings.themeId) ? { themeId: state.settings.themeId } : {}),
+      ...(state.settings.avatarType ? { avatarType: state.settings.avatarType } : {}),
+      ...(state.settings.avatarIcon ? { avatarIcon: state.settings.avatarIcon } : {}),
+      ...(isValidAnimatedAvatarId(state.settings.avatarAnimatedId)
+        ? { avatarAnimatedId: state.settings.avatarAnimatedId }
+        : {}),
+      ...(state.settings.avatarColor ? { avatarColor: state.settings.avatarColor } : {}),
+      ...(state.settings.avatarUpdatedAt ? { avatarUpdatedAt: state.settings.avatarUpdatedAt } : {}),
+      ...(state.settings.themeId && isRecognizedThemeId(state.settings.themeId) ? { themeId: normalizeThemeId(state.settings.themeId) } : {}),
       ...(state.settings.appIconId && isValidAppIconId(state.settings.appIconId) ? { appIconId: state.settings.appIconId } : {}),
       ...(syncablePhoto ? { avatarPhotoDataUrl: syncablePhoto } : {}),
     },
     wallets: state.wallets.map((w) => ({
       id: w.id,
       name: w.name,
-      icon: resolveMaterialSymbol(w.icon),
+      icon: preserveWalletIcon(w.icon),
       // Never push unmodified demo opening balances to cloud
       opening: isWalletDemoOpening(w) ? 0 : Number(w.openingBalance) || 0,
       color: w.color,
@@ -783,6 +840,7 @@ export function toFinanceWebV1Envelope(
       updatedAt: t.updatedAt,
       _ts: Date.parse(t.updatedAt) || Date.now(),
       note: t.note || '',
+      transactionNo: (t.transactionNo ?? t.txNo ?? '').trim() || undefined,
       tags: t.tagIds || [],
       recurringId: t.linkedRecurringId,
       debtId: t.linkedDebtId,
@@ -794,9 +852,13 @@ export function toFinanceWebV1Envelope(
       name: d.person,
       amount: Number(d.amount) || 0,
       paid: Number(d.paidAmount) || 0,
+      date: d.date,
       dueDate: d.dueDate,
       due: d.dueDate,
       note: d.note || '',
+      wallet: d.walletId,
+      linkedTxId: d.linkedTxId,
+      transactionNo: d.transactionNo?.trim() || undefined,
       settled: d.settled,
       updatedAt: d.updatedAt,
       _ts: Date.parse(d.updatedAt) || Date.now(),
@@ -830,6 +892,9 @@ export function toFinanceWebV1Envelope(
     ...(state.entryMemory && (state.entryMemory.recentNotes?.length > 0 || Object.keys(state.entryMemory.byType || {}).length > 0)
       ? { entryMemory: state.entryMemory }
       : {}),
+    ...(state.aiMemory && state.aiMemory.memoryUpdatedAt > 0
+      ? { aiMemory: sanitizeCloudAiMemory(state.aiMemory) }
+      : {}),
     ...(tombstones ? { tombstones } : {}),
   };
 
@@ -861,6 +926,7 @@ export function fromFinanceWebV1Data(
   savingsGoals: AppDataState['savingsGoals'];
   templates: NonNullable<AppDataState['templates']>;
   entryMemory?: AppDataState['entryMemory'];
+  aiMemory?: CloudAiMemoryPayload;
   tombstones: SyncTombstones;
   warnings: string[];
 } {
@@ -892,14 +958,14 @@ export function fromFinanceWebV1Data(
     wallets.push({
       id,
       name: String(w.name || id),
-      icon: resolveMaterialSymbol(typeof w.icon === 'string' ? w.icon : undefined),
+      icon: preserveWalletIcon(typeof w.icon === 'string' ? w.icon : undefined),
       color: typeof w.color === 'string' && w.color ? w.color : '#22D3EE',
       openingBalance: Number.isFinite(opening) ? opening : 0,
       note: typeof w.note === 'string' ? w.note : '',
       isDefault: Boolean(w.isDefault),
       demoOpeningApplied: typeof w.demoOpeningApplied === 'boolean' ? w.demoOpeningApplied : undefined,
       createdAt: toIsoTimestamp(w.createdAt ?? w._ts, nowIso),
-      updatedAt: toIsoTimestamp(w.updatedAt ?? w._ts ?? w.createdAt, nowIso),
+      ...(w.updatedAt || w._ts ? { updatedAt: toIsoTimestamp(w.updatedAt ?? w._ts, nowIso) } : {}),
     });
   }
 
@@ -943,6 +1009,24 @@ export function fromFinanceWebV1Data(
       date: dStr,
       time: timeStr,
       note: String(t.note || ''),
+      transactionNo: (() => {
+        const val =
+          typeof t.transactionNo === 'string'
+            ? t.transactionNo.trim()
+            : typeof t.txNo === 'string'
+            ? t.txNo.trim()
+            : '';
+        return val || undefined;
+      })(),
+      txNo: (() => {
+        const val =
+          typeof t.transactionNo === 'string'
+            ? t.transactionNo.trim()
+            : typeof t.txNo === 'string'
+            ? t.txNo.trim()
+            : '';
+        return val || undefined;
+      })(),
       tagIds: Array.isArray(t.tags)
         ? t.tags.map(String)
         : Array.isArray(t.tagIds)
@@ -990,8 +1074,25 @@ export function fromFinanceWebV1Data(
       person: String(d.name ?? d.person ?? 'Unknown'),
       amount: amt,
       paidAmount: Number.isFinite(paid) ? Math.min(amt, Math.max(0, paid)) : 0,
+      date:
+        typeof d.date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(d.date)
+          ? d.date.slice(0, 10)
+          : undefined,
       dueDate,
       note: typeof d.note === 'string' ? d.note : '',
+      walletId:
+        typeof d.wallet === 'string' && d.wallet
+          ? d.wallet
+          : typeof d.walletId === 'string' && d.walletId
+          ? d.walletId
+          : undefined,
+      linkedTxId:
+        typeof d.linkedTxId === 'string' && d.linkedTxId
+          ? d.linkedTxId
+          : typeof d.linkedTransactionId === 'string' && d.linkedTransactionId
+          ? d.linkedTransactionId
+          : undefined,
+      transactionNo: typeof d.transactionNo === 'string' && d.transactionNo.trim() ? d.transactionNo.trim() : undefined,
       settled: Boolean(d.settled || (Number.isFinite(paid) && paid >= amt && amt > 0)),
       payments: Array.isArray(d.payments) ? (d.payments as Debt['payments']) : [],
       isDemo: typeof d.isDemo === 'boolean' ? d.isDemo : undefined,
@@ -1059,6 +1160,7 @@ export function fromFinanceWebV1Data(
     savingsGoals: Array.isArray(remote.savingsGoals) ? (remote.savingsGoals as AppDataState['savingsGoals']) : [],
     templates: normalizeTemplates(remote.templates),
     entryMemory: remote.entryMemory ? normalizeEntryMemory(remote.entryMemory) : undefined,
+    aiMemory: remote.aiMemory ? sanitizeCloudAiMemory(remote.aiMemory) : undefined,
     tombstones: mergeTombstones(
       remote.tombstones && typeof remote.tombstones === 'object' && !Array.isArray(remote.tombstones)
         ? (remote.tombstones as SyncTombstones)
@@ -1090,6 +1192,13 @@ export async function fetchSupabaseSyncRow(
   session: AuthSession,
   onSessionUpdate: (s: AuthSession) => void
 ): Promise<SupabaseSyncRow | null> {
+  if (!canPerformAuthenticatedSync(session)) {
+    const authErr = new Error(
+      'Authenticated session and Supabase configuration are required to pull cloud data.'
+    ) as Error & { code?: string };
+    authErr.code = 'SYNC_AUTH_REQUIRED';
+    throw authErr;
+  }
   const rows = (await sbFetchWithRefresh(
     `/rest/v1/${SYNC_TABLE}?select=data,updated_at&${SYNC_ROW_KEY}=eq.${encodeURIComponent(session.user.id)}&order=updated_at.desc.nullslast`,
     session,
@@ -1169,6 +1278,13 @@ export async function pushFinanceWebV1(
   row: SupabaseSyncRow;
   skippedUnchanged?: boolean;
 }> {
+  if (!canPerformAuthenticatedSync(session)) {
+    const authErr = new Error(
+      'Authenticated session and Supabase configuration are required to push cloud data.'
+    ) as Error & { code?: string };
+    authErr.code = 'SYNC_AUTH_REQUIRED';
+    throw authErr;
+  }
   const existingMeta = getEnvelopeMeta(existingRow);
   if (
     typeof opts?.expectedRev === 'number' &&
@@ -1496,6 +1612,41 @@ export function mergeCollectionsSafe(
   let remoteCanonicalMergedCount = 0;
   const walletMap = new Map<string, Wallet>();
   for (const lw of localCanon.wallets) walletMap.set(lw.id, lw);
+  const parseWalletTs = (iso?: string): number => {
+    if (!iso) return 0;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  const mergeWalletMeta = (lw: Wallet, rw: Wallet): { wallet: Wallet; changed: boolean } => {
+    const lTs = parseWalletTs(lw.updatedAt);
+    const rTs = parseWalletTs(rw.updatedAt);
+    const rHasIcon = Boolean(rw.icon && rw.icon.trim());
+    const lHasIcon = Boolean(lw.icon && lw.icon.trim());
+    const preferRemote = rTs > lTs || (rTs === lTs && rHasIcon && !lHasIcon);
+    if (!preferRemote) return { wallet: lw, changed: false };
+
+    const nextIcon = rHasIcon ? rw.icon.trim() : lw.icon;
+    const nextColor = rw.color && rw.color.trim() ? rw.color.trim() : lw.color;
+    const nextNote = typeof rw.note === 'string' ? rw.note : lw.note;
+    const nextUpdatedAt = rw.updatedAt || lw.updatedAt;
+    const changed =
+      nextIcon !== lw.icon ||
+      nextColor !== lw.color ||
+      (nextNote || '') !== (lw.note || '') ||
+      (nextUpdatedAt || '') !== (lw.updatedAt || '');
+    if (!changed) return { wallet: lw, changed: false };
+    return {
+      wallet: {
+        ...lw,
+        icon: nextIcon,
+        color: nextColor,
+        note: nextNote,
+        ...(nextUpdatedAt ? { updatedAt: nextUpdatedAt } : {}),
+      },
+      changed: true,
+    };
+  };
+
   for (const rw of normalizedRemoteWallets) {
     const lw = walletMap.get(rw.id);
     if (!lw) {
@@ -1508,26 +1659,35 @@ export function mergeCollectionsSafe(
     const remoteRealBal = isWalletDemoOpening(rw) ? 0 : Number(rw.openingBalance) || 0;
     if (wasRemapped) remoteCanonicalMergedCount++;
 
+    const metaMerged = mergeWalletMeta(lw, rw);
+
     if (localRealBal === remoteRealBal) {
-      // Keep canonical name/default flag, preserve local styling if already set
+      // Never skip when balances match: newer icon/color/note/updatedAt MUST still merge!
+      if (metaMerged.changed) {
+        walletMap.set(rw.id, metaMerged.wallet);
+        pulledCount++;
+      }
       continue;
     }
     if (localRealBal === 0 && remoteRealBal !== 0) {
       walletMap.set(rw.id, {
-        ...lw,
+        ...metaMerged.wallet,
         openingBalance: remoteRealBal,
         demoOpeningApplied: false,
       });
       pulledCount++;
     } else if (remoteRealBal === 0 && localRealBal !== 0) {
-      // Keep local non-zero real balance safely
-      continue;
+      // Keep local non-zero real balance safely while preserving newer icon/color/note metadata
+      if (metaMerged.changed) {
+        walletMap.set(rw.id, metaMerged.wallet);
+        pulledCount++;
+      }
     } else {
       // Both have distinct non-zero real opening balances -> surface conflict instead of silent overwrite
       conflicts.push({
         collection: 'wallets',
         id: rw.id,
-        local: lw as unknown as Record<string, unknown>,
+        local: metaMerged.wallet as unknown as Record<string, unknown>,
         remote: rw as unknown as Record<string, unknown>,
       });
     }
@@ -1558,31 +1718,23 @@ export function mergeCollectionsSafe(
     if (typeof remProfile.name === 'string' && remProfile.name.trim() && !nextSettings.profileName) {
       nextSettings.profileName = remProfile.name.trim();
     }
-    if (
-      remProfile.avatarType === 'icon' ||
-      remProfile.avatarType === 'animated' ||
-      remProfile.avatarType === 'photo'
-    ) {
-      nextSettings.avatarType = remProfile.avatarType;
-    }
-    if (typeof remProfile.avatarIcon === 'string' && remProfile.avatarIcon) {
-      nextSettings.avatarIcon = remProfile.avatarIcon;
-    }
-    if (isValidAnimatedAvatarId(remProfile.avatarAnimatedId)) {
-      nextSettings.avatarAnimatedId = remProfile.avatarAnimatedId;
-    }
-    if (typeof remProfile.avatarColor === 'string' && remProfile.avatarColor) {
-      nextSettings.avatarColor = remProfile.avatarColor;
-    }
-    if (
-      typeof remProfile.avatarPhotoDataUrl === 'string' &&
-      remProfile.avatarPhotoDataUrl.startsWith('data:image/') &&
-      remProfile.avatarPhotoDataUrl.length <= 40000
-    ) {
-      nextSettings.avatarPhotoDataUrl = remProfile.avatarPhotoDataUrl;
-    }
-    if (isValidThemeId(remProfile.themeId)) {
-      nextSettings.themeId = remProfile.themeId;
+    const remoteAvatar: SavedAvatarPreference = {
+      avatarType: isValidAvatarType(remProfile.avatarType) ? remProfile.avatarType : undefined,
+      avatarIcon: typeof remProfile.avatarIcon === 'string' && remProfile.avatarIcon ? remProfile.avatarIcon : undefined,
+      avatarAnimatedId: isValidAnimatedAvatarId(remProfile.avatarAnimatedId) ? remProfile.avatarAnimatedId : undefined,
+      avatarColor: typeof remProfile.avatarColor === 'string' && remProfile.avatarColor ? remProfile.avatarColor : undefined,
+      avatarPhotoDataUrl:
+        typeof remProfile.avatarPhotoDataUrl === 'string' &&
+        remProfile.avatarPhotoDataUrl.startsWith('data:image/') &&
+        remProfile.avatarPhotoDataUrl.length <= 40000
+          ? remProfile.avatarPhotoDataUrl
+          : undefined,
+      avatarUpdatedAt: typeof remProfile.avatarUpdatedAt === 'string' ? remProfile.avatarUpdatedAt : undefined,
+    };
+    const avatarResolved = resolveNewestAvatar(nextSettings, remoteAvatar);
+    Object.assign(nextSettings, avatarResolved.avatar);
+    if (isRecognizedThemeId(remProfile.themeId)) {
+      nextSettings.themeId = normalizeThemeId(remProfile.themeId);
     }
     if (isValidAppIconId(remProfile.appIconId)) {
       nextSettings.appIconId = remProfile.appIconId;
@@ -1631,6 +1783,16 @@ export function mergeCollectionsSafe(
         return Array.from(tplMap.values()).sort((a, b) => a.sortOrder - b.sortOrder);
       })(),
       entryMemory: mergeEntryMemory(workingLocal.entryMemory, remote.entryMemory),
+      ...(workingLocal.aiMemory || remote.aiMemory
+        ? {
+            aiMemory: sanitizeCloudAiMemory(
+              mergeAiMemoryLww(
+                sanitizeAiMemory(workingLocal.aiMemory || createDefaultAiMemory()),
+                remote.aiMemory
+              ).merged
+            ),
+          }
+        : {}),
       tombstones: mergedTombstones,
       ...(mergedSettings ? { settings: mergedSettings } : {}),
       demoStatus: workingLocal.demoStatus,
@@ -1692,9 +1854,19 @@ export function computeCanonicalContentHash(state: AppDataState): string {
   };
 
   const canonical = {
+    profile: {
+      avatarType: cleanState.settings.avatarType || '',
+      avatarIcon: cleanState.settings.avatarIcon || '',
+      avatarAnimatedId: cleanState.settings.avatarAnimatedId || '',
+      avatarColor: cleanState.settings.avatarColor || '',
+      avatarUpdatedAt: cleanState.settings.avatarUpdatedAt || '',
+    },
     wallets: byId(cleanState.wallets).map((w) => ({
       id: getCanonicalWalletKey(w) || w.id,
       opening: isWalletDemoOpening(w) ? 0 : Math.round(Number(w.openingBalance) || 0),
+      icon: preserveWalletIcon(w.icon),
+      color: (w.color || '').trim(),
+      updatedAt: w.updatedAt || '',
     })),
     txs: byId(cleanState.transactions).map((t) => ({
       id: t.id,
@@ -1705,7 +1877,9 @@ export function computeCanonicalContentHash(state: AppDataState): string {
       date: t.date,
       time: t.time || '',
       note: t.note || '',
+      transactionNo: (t.transactionNo ?? t.txNo ?? '').trim(),
       cat: t.categoryId || '',
+      ...(t.linkedDebtId ? { linkedDebtId: t.linkedDebtId } : {}),
     })),
     debts: byId(cleanState.debts).map((d) => ({
       id: d.id,
@@ -1715,6 +1889,8 @@ export function computeCanonicalContentHash(state: AppDataState): string {
       paidAmount: Math.round(Number(d.paidAmount) || 0),
       dueDate: d.dueDate,
       settled: Boolean(d.settled),
+      ...(d.linkedTxId ? { linkedTxId: d.linkedTxId } : {}),
+      ...(d.transactionNo ? { transactionNo: d.transactionNo } : {}),
     })),
     recurring: byId(cleanState.recurringRules).map((r) => ({
       id: r.id,
@@ -1759,6 +1935,9 @@ export function computeCanonicalContentHash(state: AppDataState): string {
           })),
         }
       : {}),
+    ...(cleanState.aiMemory && cleanState.aiMemory.memoryUpdatedAt > 0
+      ? { aiMemory: sanitizeCloudAiMemory(cleanState.aiMemory) }
+      : {}),
     ...(cleanState.tombstones && Object.keys(cleanState.tombstones).length > 0
       ? {
           tombstones: Object.keys(cleanState.tombstones)
@@ -1779,6 +1958,11 @@ export function getLatestModifiedIso(state: AppDataState): string | null {
     if (Number.isFinite(ms) && ms > maxMs) maxMs = ms;
   };
   const { cleanState } = getNormalizedRealState(state);
+  consider(cleanState.settings.avatarUpdatedAt);
+  if (cleanState.aiMemory?.memoryUpdatedAt && cleanState.aiMemory.memoryUpdatedAt > 0) {
+    consider(new Date(cleanState.aiMemory.memoryUpdatedAt).toISOString());
+  }
+  for (const w of cleanState.wallets) consider(w.updatedAt);
   for (const t of cleanState.transactions) consider(t.updatedAt || t.createdAt);
   for (const d of cleanState.debts) consider(d.updatedAt || d.createdAt);
   for (const r of cleanState.recurringRules) consider(r.createdAt);
@@ -1827,31 +2011,23 @@ function mergeSafeProfileSettings(
   if (typeof remProfile.name === 'string' && remProfile.name.trim()) {
     nextSettings.profileName = remProfile.name.trim();
   }
-  if (
-    remProfile.avatarType === 'icon' ||
-    remProfile.avatarType === 'animated' ||
-    remProfile.avatarType === 'photo'
-  ) {
-    nextSettings.avatarType = remProfile.avatarType;
-  }
-  if (typeof remProfile.avatarIcon === 'string' && remProfile.avatarIcon) {
-    nextSettings.avatarIcon = remProfile.avatarIcon;
-  }
-  if (isValidAnimatedAvatarId(remProfile.avatarAnimatedId)) {
-    nextSettings.avatarAnimatedId = remProfile.avatarAnimatedId;
-  }
-  if (typeof remProfile.avatarColor === 'string' && remProfile.avatarColor) {
-    nextSettings.avatarColor = remProfile.avatarColor;
-  }
-  if (
-    typeof remProfile.avatarPhotoDataUrl === 'string' &&
-    remProfile.avatarPhotoDataUrl.startsWith('data:image/') &&
-    remProfile.avatarPhotoDataUrl.length <= 40000
-  ) {
-    nextSettings.avatarPhotoDataUrl = remProfile.avatarPhotoDataUrl;
-  }
-  if (isValidThemeId(remProfile.themeId)) {
-    nextSettings.themeId = remProfile.themeId;
+  const remoteAvatar: SavedAvatarPreference = {
+    avatarType: isValidAvatarType(remProfile.avatarType) ? remProfile.avatarType : undefined,
+    avatarIcon: typeof remProfile.avatarIcon === 'string' && remProfile.avatarIcon ? remProfile.avatarIcon : undefined,
+    avatarAnimatedId: isValidAnimatedAvatarId(remProfile.avatarAnimatedId) ? remProfile.avatarAnimatedId : undefined,
+    avatarColor: typeof remProfile.avatarColor === 'string' && remProfile.avatarColor ? remProfile.avatarColor : undefined,
+    avatarPhotoDataUrl:
+      typeof remProfile.avatarPhotoDataUrl === 'string' &&
+      remProfile.avatarPhotoDataUrl.startsWith('data:image/') &&
+      remProfile.avatarPhotoDataUrl.length <= 40000
+        ? remProfile.avatarPhotoDataUrl
+        : undefined,
+    avatarUpdatedAt: typeof remProfile.avatarUpdatedAt === 'string' ? remProfile.avatarUpdatedAt : undefined,
+  };
+  const avatarResolved = resolveNewestAvatar(nextSettings, remoteAvatar);
+  Object.assign(nextSettings, avatarResolved.avatar);
+  if (isRecognizedThemeId(remProfile.themeId)) {
+    nextSettings.themeId = normalizeThemeId(remProfile.themeId);
   }
   if (isValidAppIconId(remProfile.appIconId)) {
     nextSettings.appIconId = remProfile.appIconId;
@@ -1962,6 +2138,16 @@ export function buildCloudReplacedState(
       savingsGoals: finalCanon.savingsGoals,
       templates: remote.templates,
       entryMemory: remote.entryMemory ? normalizeEntryMemory(remote.entryMemory) : localReal.entryMemory,
+      ...(localReal.aiMemory || remote.aiMemory
+        ? {
+            aiMemory: sanitizeCloudAiMemory(
+              mergeAiMemoryLww(
+                sanitizeAiMemory(localReal.aiMemory || createDefaultAiMemory()),
+                remote.aiMemory
+              ).merged
+            ),
+          }
+        : {}),
       tombstones: mergeTombstones(remote.tombstones),
       settings: mergeSafeProfileSettings(localReal.settings, remoteRaw),
     },

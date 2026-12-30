@@ -239,9 +239,21 @@ export function classifyGeminiFailure(
   status: number,
   errorText = '',
   errorCode = ''
-): 'limited' | 'invalid' | 'other' {
+): 'limited' | 'invalid' | 'timeout' | 'other' {
   const code = errorCode.toUpperCase();
   const msg = errorText.toLowerCase();
+  if (code === 'CANCELLED') {
+    return 'other';
+  }
+  if (
+    code === 'TIMEOUT' ||
+    status === 408 ||
+    status === 504 ||
+    msg.includes('timed out') ||
+    msg.includes('timeout')
+  ) {
+    return 'timeout';
+  }
   if (
     code === 'RATE_LIMIT' ||
     status === 429 ||
@@ -281,9 +293,14 @@ export function formatAllKeysExhaustedError(lang: 'my' | 'en'): string {
 export function formatKeyRotateNotice(
   fromMask: string,
   toMask: string,
-  reason: 'limited' | 'invalid',
+  reason: 'limited' | 'invalid' | 'timeout',
   lang: 'my' | 'en'
 ): string {
+  if (reason === 'timeout') {
+    return lang === 'en'
+      ? `Key ${fromMask} timed out — trying ${toMask}`
+      : `Key ${fromMask} အချိန်ကျော်သွားသည် — ${toMask} သို့ ပြောင်းစမ်းနေသည်`;
+  }
   if (reason === 'invalid') {
     return lang === 'en'
       ? `Key ${fromMask} invalid — switched to ${toMask}`
@@ -300,7 +317,7 @@ export function formatKeyRotateNotice(
 export async function executeWithKeyRotation<T>(params: {
   initialState: StoredGeminiKeyState;
   onStateChange: (next: StoredGeminiKeyState) => void;
-  onRotate?: (fromMask: string, toMask: string, reason: 'limited' | 'invalid') => void;
+  onRotate?: (fromMask: string, toMask: string, reason: 'limited' | 'invalid' | 'timeout') => void;
   lang: 'my' | 'en';
   nowMs?: () => number;
   executor: (customApiKey: string | undefined, meta: { keyIndex: number; mask: string }) => Promise<T>;
@@ -355,6 +372,21 @@ export async function executeWithKeyRotation<T>(params: {
       const failureKind = classifyGeminiFailure(e?.status || 0, e?.message || '', e?.code || '');
       if (failureKind === 'other') {
         throw err;
+      }
+
+      // On timeout, rotate immediately without cooling down the timed-out key for 10 min
+      if (failureKind === 'timeout') {
+        const nextIdx = getNextAvailableKeyIndex(current, tried, idx + 1, getNow());
+        if (nextIdx === null) {
+          throw err;
+        }
+        const nextMask = maskApiKey(current.keys[nextIdx].key);
+        current = { ...current, activeIndex: nextIdx };
+        params.onStateChange(current);
+        params.onRotate?.(currentMask, nextMask, 'timeout');
+        rotated = true;
+        idx = nextIdx;
+        continue;
       }
 
       // Mark failed key as limited (cooldown) or invalid

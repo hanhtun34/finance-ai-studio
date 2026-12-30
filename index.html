@@ -3,6 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; media-src 'self' data: blob:; connect-src 'self' https://*.supabase.co wss://*.supabase.co https://byhocfzwlbhzmkusnflx.supabase.co wss://byhocfzwlbhzmkusnflx.supabase.co https://generativelanguage.googleapis.com; object-src 'none'; base-uri 'self'; form-action 'self'"
+    />
     <title>ငွေစာရင်း Finance</title>
     <meta name="description" content="ကိုယ်ပိုင်ငွေကြေးစီမံခန့်ခွဲမှု၊ ဘတ်ဂျက်၊ အကြွေး၊ စုငွေ၊ ပြေစာစကန်နှင့် Nova AI ပါဝင်သော မြန်မာဘာသာ ငွေစာရင်း အက်ပ်" />
     <meta property="og:title" content="ငွေစာရင်း Finance" />
@@ -30,7 +34,7 @@
           'emerald-dark': '#071310',
           'violet-dark': '#0D0A1A',
           'rose-dark': '#160A11',
-          'amber-dark': '#141008',
+          'cyan-silver': '#0A1222',
           'ocean-dark': '#061124'
         };
         var LIGHT = {
@@ -55,6 +59,9 @@
             }
           }
         } catch (e) {}
+        if (id === 'amber-dark' || id === 'amber' || id === 'gold' || id === 'gold-dark') {
+          id = 'cyan-silver';
+        }
         if (id === 'system') {
           var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
           id = prefersDark ? 'cyan-navy' : 'cyan-light';

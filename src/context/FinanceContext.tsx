@@ -29,6 +29,11 @@ import {
 } from '../types';
 import { applyThemeToDocument, normalizeThemeId } from '../utils/themes';
 import {
+  ackSyncedQueueItems,
+  enqueueSyncItem,
+  reconcileSyncQueue,
+} from '../utils/syncQueueHelpers';
+import {
   addKeyToState,
   deleteKeyFromState,
   executeWithKeyRotation,
@@ -54,6 +59,24 @@ import {
   stripDemoFromState,
 } from '../data/seedData';
 import { currentTimeStr, formatKs, formatMoney, generateId, todayDateStr } from '../utils/format';
+import {
+  hasAvatarKeys,
+  readSavedAvatarFromStorage,
+  resolveNewestAvatar,
+  saveAvatarToStorage,
+} from '../utils/avatarStorage';
+import {
+  markAiMemoryBackedUp,
+  mergeAiMemoryLww,
+  patchAiMemory,
+  readAiMemoryFromStorage,
+  saveAiMemoryToStorage,
+  shouldRunHourlyMemoryBackup,
+  toCloudAiMemoryPayload,
+  upsertMerchantMapping,
+  type AiMemoryRecord,
+  type CloudAiMemoryPayload,
+} from '../utils/aiMemory';
 import { advanceRecurringDate, getPeriodRange, PeriodRange, shiftPeriodAnchor } from '../utils/period';
 import {
   computeBudgetUsages,
@@ -72,6 +95,12 @@ import {
   normalizeTemplates,
   recordTransactionMemory,
 } from '../utils/entryHelpers';
+import {
+  applyAutoLinkedDebtOnTxSave,
+  type DebtAutoLinkOptions,
+  detachOriginatingLinkedDebt,
+  getAutoDebtMode,
+} from '../utils/financeHelpers';
 import { hashSecret, verifySecret } from '../utils/crypto';
 import { ImportSummary, JsonImportSummary } from '../utils/importExport';
 import { OversightDecision, OversightRequest, runSecurityOversight } from '../utils/securityOversight';
@@ -80,6 +109,7 @@ import {
   buildDeterministicConflictFallback,
   buildMergedResolutionState,
   canAutoApplyAiDecision,
+  canPerformAuthenticatedSync,
   classifySyncError,
   computeCanonicalContentHash,
   evaluateSyncPlan,
@@ -206,7 +236,10 @@ interface FinanceContextValue {
   reconcileWalletBalance: (walletId: string, actualBalance: number, note?: string) => void;
 
   // CRUD Transactions
-  saveTransaction: (tx: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }) => Transaction;
+  saveTransaction: (
+    tx: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
+    options?: { autoLinkDebt?: DebtAutoLinkOptions }
+  ) => Transaction;
   saveTransactionsBulk: (
     inputs: Array<Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'>>
   ) => Transaction[];
@@ -254,7 +287,7 @@ interface FinanceContextValue {
     walletId?: string,
     note?: string,
     createTx?: boolean,
-    opts?: { date?: string; time?: string; categoryId?: string; txNo?: string; source?: Transaction['source'] }
+    opts?: { date?: string; time?: string; categoryId?: string; transactionNo?: string; txNo?: string; source?: Transaction['source'] }
   ) => void;
   settleDebt: (debtId: string) => void;
 
@@ -303,6 +336,21 @@ interface FinanceContextValue {
   // Settings
   updateSettings: (partial: Partial<AppSettings>) => void;
 
+  // Unified login-gated AI Memory (ngwe_ai_memory_v1 + hourly online backup)
+  aiMemory: AiMemoryRecord;
+  aiMemoryActive: boolean;
+  aiMemoryBackupBusy: boolean;
+  updateAiMemory: (
+    patch: Partial<
+      Pick<
+        AiMemoryRecord,
+        'memoryEnabled' | 'novaTone' | 'customInstruction' | 'goals' | 'merchantMappings' | 'notificationRules'
+      >
+    > | ((prev: AiMemoryRecord) => AiMemoryRecord)
+  ) => void;
+  saveReceiptMerchantMapping: (merchantName: string, category: string, walletId: string) => void;
+  backupAiMemoryNow: (opts?: { silent?: boolean }) => Promise<{ ok: boolean; error?: string }>;
+
   // Demo data management
   demoItemCount: number;
   loadDemoData: () => void;
@@ -337,6 +385,7 @@ interface FinanceContextValue {
     opts?: { silent?: boolean; pushPendingAfter?: boolean }
   ) => Promise<{ ok: boolean; error?: string; conflictCount?: number; pulledCount?: number }>;
   resolveSyncConflict: (conflict: SyncConflict, choice: 'local' | 'remote') => void;
+  cleanStalePendingQueue: () => { removedCount: number; keptRealCount: number };
   remoteUpdateNotice: { count: number; at: string; deviceName?: string } | null;
   dismissRemoteUpdateNotice: () => void;
 
@@ -351,9 +400,13 @@ let bootWalletMergeNotice: { mergedCount: number; movedRecordCount: number } | n
 function loadAndMigrateState(): AppDataState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
+    const savedAvatar = readSavedAvatarFromStorage();
     if (!raw) {
       // Fresh install: start completely EMPTY with 4 default wallets at 0 balance + default categories
       const empty = createEmptyState();
+      if (savedAvatar) {
+        empty.settings = { ...empty.settings, ...savedAvatar };
+      }
       localStorage.setItem(STORAGE_KEY, JSON.stringify(empty));
       return empty;
     }
@@ -382,6 +435,25 @@ function loadAndMigrateState(): AppDataState {
       };
     }
 
+    const baseSettings = {
+      ...DEFAULT_SETTINGS,
+      ...(parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {}),
+      language: parsed.settings?.language === 'en' ? 'en' : 'my',
+      themeId: normalizeThemeId(parsed.settings?.themeId),
+      oversightMode:
+        parsed.settings?.oversightMode === 'monitor' || parsed.settings?.oversightMode === 'off'
+          ? parsed.settings.oversightMode
+          : 'enforce',
+    } as AppSettings;
+
+    // Never let DEFAULT_SETTINGS overwrite an avatar stored in dedicated localStorage
+    const mergedAvatar = savedAvatar
+      ? resolveNewestAvatar(parsed.settings || {}, savedAvatar).avatar
+      : undefined;
+    const hydratedSettings: AppSettings = mergedAvatar
+      ? { ...baseSettings, ...mergedAvatar }
+      : baseSettings;
+
     // Never wipe or alter existing user records — only fill missing top-level keys & defaults safely
     return {
       schemaVersion: SCHEMA_VERSION,
@@ -398,7 +470,21 @@ function loadAndMigrateState(): AppDataState {
       savingsGoals: canon.savingsGoals,
       hiddenNotes: Array.isArray(parsed.hiddenNotes) ? parsed.hiddenNotes : [],
       history: Array.isArray(parsed.history) ? parsed.history : [],
-      syncQueue: Array.isArray(parsed.syncQueue) ? parsed.syncQueue : [],
+      syncQueue: reconcileSyncQueue({
+        syncQueue: Array.isArray(parsed.syncQueue) ? parsed.syncQueue : [],
+        wallets: canon.wallets,
+        transactions: canon.transactions,
+        debts: canon.debts,
+        recurringRules: canon.recurringRules,
+        budgets: Array.isArray(parsed.budgets) ? parsed.budgets : [],
+        savingsGoals: canon.savingsGoals,
+        categories:
+          Array.isArray(parsed.categories) && parsed.categories.length > 0
+            ? ensureRequiredDefaultCategories(parsed.categories)
+            : DEFAULT_CATEGORIES.map((c) => ({ ...c })),
+        tags: Array.isArray(parsed.tags) ? parsed.tags : [],
+        tombstones: parsed.tombstones && typeof parsed.tombstones === 'object' ? parsed.tombstones : {},
+      }).queue,
       oversightLog: Array.isArray(parsed.oversightLog) ? parsed.oversightLog : [],
       templates: normalizeTemplates(parsed.templates),
       entryMemory: parsed.entryMemory ? normalizeEntryMemory(parsed.entryMemory) : createEmptyEntryMemory(),
@@ -414,18 +500,28 @@ function loadAndMigrateState(): AppDataState {
         ? parsed.dismissedDemoSignatures
         : [],
       tombstones: parsed.tombstones && typeof parsed.tombstones === 'object' ? parsed.tombstones : {},
-      settings: {
-        ...DEFAULT_SETTINGS,
-        ...(parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {}),
-        language: parsed.settings?.language === 'en' ? 'en' : 'my',
-        oversightMode:
-          parsed.settings?.oversightMode === 'monitor' || parsed.settings?.oversightMode === 'off'
-            ? parsed.settings.oversightMode
-            : 'enforce',
-      },
+      settings: hydratedSettings,
+      ...(() => {
+        const localMem = readAiMemoryFromStorage();
+        const mergedMem = parsed.aiMemory
+          ? mergeAiMemoryLww(localMem, parsed.aiMemory).merged
+          : localMem;
+        return mergedMem.memoryUpdatedAt > 0
+          ? { aiMemory: toCloudAiMemoryPayload(mergedMem) }
+          : {};
+      })(),
     };
   } catch {
-    return createEmptyState();
+    const empty = createEmptyState();
+    const savedAvatar = readSavedAvatarFromStorage();
+    if (savedAvatar) {
+      empty.settings = { ...empty.settings, ...savedAvatar };
+    }
+    const localMem = readAiMemoryFromStorage();
+    if (localMem.memoryUpdatedAt > 0) {
+      empty.aiMemory = toCloudAiMemoryPayload(localMem);
+    }
+    return empty;
   }
 }
 
@@ -514,6 +610,78 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const pushRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNetworkFailureAtRef = useRef(0);
   const syncNowRef = useRef<((opts?: { silent?: boolean; sessionOverride?: AuthSession }) => Promise<void>) | null>(null);
+  // Unified AI Memory (lazy synchronous load + isHydrated save guard; never cleared on logout)
+  const [aiMemory, setAiMemory] = useState<AiMemoryRecord>(() => readAiMemoryFromStorage());
+  const [aiMemoryBackupBusy, setAiMemoryBackupBusy] = useState(false);
+  const aiMemoryHydratedRef = useRef(false);
+  const aiMemoryRef = useRef<AiMemoryRecord>(aiMemory);
+  const aiMemoryActive = Boolean(authSession && aiMemory.memoryEnabled);
+
+  useEffect(() => {
+    aiMemoryRef.current = aiMemory;
+    if (!aiMemoryHydratedRef.current) {
+      aiMemoryHydratedRef.current = true;
+      return;
+    }
+    saveAiMemoryToStorage(aiMemory);
+  }, [aiMemory]);
+
+  const applyRemoteAiMemoryIfNewer = useCallback((remoteMem: CloudAiMemoryPayload | undefined) => {
+    if (!remoteMem) return;
+    setAiMemory((prev) => {
+      const { merged, winner } = mergeAiMemoryLww(prev, remoteMem);
+      if (winner === 'local') return prev;
+      saveAiMemoryToStorage(merged);
+      aiMemoryRef.current = merged;
+      return merged;
+    });
+  }, []);
+
+  const markAiMemoryBackedUpState = useCallback((backupMs = Date.now()) => {
+    setAiMemory((prev) => {
+      if (!prev.memoryDirty && prev.lastMemoryBackupAt >= backupMs) return prev;
+      const next = markAiMemoryBackedUp(prev, backupMs);
+      saveAiMemoryToStorage(next);
+      aiMemoryRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const updateAiMemory = useCallback(
+    (
+      patchOrUpdater:
+        | Partial<
+            Pick<
+              AiMemoryRecord,
+              'memoryEnabled' | 'novaTone' | 'customInstruction' | 'goals' | 'merchantMappings' | 'notificationRules'
+            >
+          >
+        | ((prev: AiMemoryRecord) => AiMemoryRecord)
+    ) => {
+      setAiMemory((prev) => {
+        const next =
+          typeof patchOrUpdater === 'function'
+            ? patchOrUpdater(prev)
+            : patchAiMemory(prev, patchOrUpdater, Date.now());
+        if (next === prev) return prev;
+        saveAiMemoryToStorage(next);
+        aiMemoryRef.current = next;
+        const cloudPayload = toCloudAiMemoryPayload(next);
+        setData((d) => ({ ...d, aiMemory: cloudPayload }));
+        return next;
+      });
+    },
+    []
+  );
+
+  const saveReceiptMerchantMapping = useCallback(
+    (merchantName: string, category: string, walletId: string) => {
+      if (!authSession || !aiMemoryRef.current.memoryEnabled) return;
+      updateAiMemory((prev) => upsertMerchantMapping(prev, merchantName, category, walletId, Date.now()));
+    },
+    [authSession, updateAiMemory]
+  );
+
   const aiDecidingConflictRef = useRef<string | null>(null);
   const recentRequestIdsRef = useRef<Set<string>>(new Set());
   const lastActionSigRef = useRef<{ sig: string; at: number }>({ sig: '', at: 0 });
@@ -883,7 +1051,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       return {
         history: [entry, ...prev.history].slice(0, 200),
-        syncQueue: [...prev.syncQueue, queueItem],
+        syncQueue: enqueueSyncItem(prev.syncQueue, queueItem),
         tombstones: nextTombstones,
         historyId,
       };
@@ -1027,10 +1195,13 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (input.id) {
           const existing = prev.wallets.find((w) => w.id === input.id);
           if (!existing) return prev;
+          const nowIso = new Date().toISOString();
           const updated: Wallet = {
             ...existing,
             ...input,
             id: existing.id,
+            icon: input.icon && input.icon.trim() ? input.icon.trim() : existing.icon,
+            updatedAt: input.updatedAt || nowIso,
             demoOpeningApplied:
               input.openingBalance !== existing.openingBalance ? false : existing.demoOpeningApplied,
           };
@@ -1038,7 +1209,8 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           historyId = meta.historyId;
           return { ...prev, wallets: prev.wallets.map((w) => (w.id === updated.id ? updated : w)), history: meta.history, syncQueue: meta.syncQueue };
         }
-        const created: Wallet = { ...input, id: generateId('w'), createdAt: new Date().toISOString() };
+        const nowIso = new Date().toISOString();
+        const created: Wallet = { ...input, id: generateId('w'), createdAt: nowIso, updatedAt: input.updatedAt || nowIso };
         const meta = appendHistory(prev, 'wallet', created.id, 'create', tr(`ပိုက်ဆံအိတ် "${created.name}" ထည့်သွင်းပြီး`, `Added wallet "${created.name}"`), null, created);
         historyId = meta.historyId;
         return { ...prev, wallets: [...prev.wallets, created], history: meta.history, syncQueue: meta.syncQueue };
@@ -1130,7 +1302,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const saveTransaction = useCallback(
-    (input: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }): Transaction => {
+    (
+      input: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
+      options?: { autoLinkDebt?: DebtAutoLinkOptions }
+    ): Transaction => {
       // Idempotency: ignore repeated saves with the same clientRequestId (e.g., double-tap)
       if (!input.id && input.clientRequestId) {
         if (recentRequestIdsRef.current.has(input.clientRequestId)) {
@@ -1146,61 +1321,156 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       }
       const now = new Date().toISOString();
+      const hasTxNoInput = 'transactionNo' in input || 'txNo' in input;
+      const cleanTxNo = hasTxNoInput ? (input.transactionNo ?? input.txNo ?? '').trim() : '';
+      const txNoFields = hasTxNoInput
+        ? { transactionNo: cleanTxNo || undefined, txNo: cleanTxNo || undefined }
+        : {};
       let result: Transaction = {
         ...input,
+        ...txNoFields,
         id: input.id || generateId('tx'),
         isDemo: false,
         createdAt: now,
         updatedAt: now,
       };
       let historyId = '';
+      const linkedOutcome: {
+        action: 'created' | 'updated' | 'deleted' | 'unlinked' | 'none';
+        type: 'receivable' | 'payable' | null;
+      } = {
+        action: 'none',
+        type: null,
+      };
       setData((prev) => {
         if (!input.id && input.clientRequestId && prev.transactions.some((t) => t.clientRequestId === input.clientRequestId)) {
           return prev;
         }
-        if (input.id) {
-          const existing = prev.transactions.find((t) => t.id === input.id);
-          if (!existing) return prev;
-          result = { ...existing, ...input, id: existing.id, isDemo: false, updatedAt: now };
-          const label = result.type === 'income' ? tr('ဝင်ငွေ', 'Income') : result.type === 'expense' ? tr('အသုံးစရိတ်', 'Expense') : tr('လွှဲပြောင်းမှု', 'Transfer');
-          const meta = appendHistory(
-            prev,
-            'transaction',
-            result.id,
-            'update',
-            `${label} · ${tr(formatKs(result.amount), formatMoney(result.amount, 'en'))}`,
-            existing,
-            result
-          );
-          historyId = meta.historyId;
-          return {
-            ...prev,
-            transactions: prev.transactions.map((t) => (t.id === result.id ? result : t)),
-            entryMemory: recordTransactionMemory(prev.entryMemory, result, now),
-            history: meta.history,
-            syncQueue: meta.syncQueue,
-          };
-        }
+        const isEdit = Boolean(input.id);
+        const existingTx = isEdit ? prev.transactions.find((t) => t.id === input.id) : undefined;
+        if (isEdit && !existingTx) return prev;
+
+        const baseTx: Transaction = existingTx
+          ? { ...existingTx, ...input, ...txNoFields, id: existingTx.id, isDemo: false, updatedAt: now }
+          : result;
+
+        const catObj = baseTx.categoryId ? prev.categories.find((c) => c.id === baseTx.categoryId) : null;
+        const detectedKind = getAutoDebtMode(catObj, baseTx.type);
+        const autoRes = applyAutoLinkedDebtOnTxSave({
+          debts: prev.debts,
+          tx: baseTx,
+          isEdit,
+          kind: detectedKind,
+          autoLink: options?.autoLinkDebt,
+          newDebtId: generateId('d'),
+          nowIso: now,
+        });
+        result = autoRes.tx;
+        linkedOutcome.action = autoRes.debtAction;
+        linkedOutcome.type = autoRes.linkedDebt ? autoRes.linkedDebt.type : detectedKind;
+
         const label = result.type === 'income' ? tr('ဝင်ငွေ', 'Income') : result.type === 'expense' ? tr('အသုံးစရိတ်', 'Expense') : tr('လွှဲပြောင်းမှု', 'Transfer');
         const meta = appendHistory(
           prev,
           'transaction',
           result.id,
-          'create',
+          isEdit ? 'update' : 'create',
           `${label} · ${tr(formatKs(result.amount), formatMoney(result.amount, 'en'))}`,
-          null,
+          existingTx || null,
           result
         );
         historyId = meta.historyId;
+
+        let nextSyncQueue = meta.syncQueue;
+        const nextTombstones = { ...(meta.tombstones || {}) };
+        if (autoRes.debtAction === 'deleted' && autoRes.removedDebtId) {
+          nextTombstones[tombstoneKey('debts', autoRes.removedDebtId)] = {
+            deletedAt: now,
+            deviceId: getDeviceId(),
+          };
+          nextSyncQueue = [
+            ...nextSyncQueue,
+            {
+              id: generateId('sq'),
+              timestamp: now,
+              entityType: 'debt',
+              action: 'delete',
+              entityId: autoRes.removedDebtId,
+            },
+          ];
+        } else if (autoRes.debtAction !== 'none' && autoRes.linkedDebt) {
+          nextSyncQueue = [
+            ...nextSyncQueue,
+            {
+              id: generateId('sq'),
+              timestamp: now,
+              entityType: 'debt',
+              action: autoRes.debtAction === 'created' ? 'create' : 'update',
+              entityId: autoRes.linkedDebt.id,
+            },
+          ];
+        }
+
         return {
           ...prev,
-          transactions: [result, ...prev.transactions],
+          transactions: isEdit
+            ? prev.transactions.map((t) => (t.id === result.id ? result : t))
+            : [result, ...prev.transactions],
+          debts: autoRes.debts,
           entryMemory: recordTransactionMemory(prev.entryMemory, result, now),
           history: meta.history,
-          syncQueue: meta.syncQueue,
+          syncQueue: nextSyncQueue,
+          tombstones: nextTombstones,
         };
       });
-      showSnackbar(input.id ? tr('မှတ်တမ်း ပြင်ဆင်ပြီးပါပြီ', 'Transaction updated') : tr('မှတ်တမ်း ထည့်သွင်းပြီးပါပြီ', 'Transaction added'), 'success', historyId);
+
+      if (linkedOutcome.action === 'created' && linkedOutcome.type) {
+        const typeMy = linkedOutcome.type === 'receivable' ? 'ရရန်' : 'ပေးရန်';
+        const typeEn = linkedOutcome.type === 'receivable' ? 'Receivable' : 'Payable';
+        showSnackbar(
+          tr(
+            `မှတ်တမ်းသိမ်းပြီး — အကြွေးစာရင်း (${typeMy}) ထဲ ထည့်ပြီးပါပြီ`,
+            `Saved — added to Debts (${typeEn})`
+          ),
+          'success',
+          historyId
+        );
+      } else if (linkedOutcome.action === 'updated' && linkedOutcome.type) {
+        const typeMy = linkedOutcome.type === 'receivable' ? 'ရရန်' : 'ပေးရန်';
+        const typeEn = linkedOutcome.type === 'receivable' ? 'Receivable' : 'Payable';
+        showSnackbar(
+          tr(
+            `မှတ်တမ်းနှင့် အကြွေးစာရင်း (${typeMy}) ကို ပြင်ဆင်ပြီးပါပြီ`,
+            `Updated transaction & linked Debt (${typeEn})`
+          ),
+          'success',
+          historyId
+        );
+      } else if (linkedOutcome.action === 'deleted') {
+        showSnackbar(
+          tr(
+            'မှတ်တမ်းသိမ်းပြီး — ချိတ်ဆက်ထားသော အကြွေးစာရင်းကို ဖျက်ပြီးပါပြီ',
+            'Saved — removed linked Debt entry'
+          ),
+          'success',
+          historyId
+        );
+      } else if (linkedOutcome.action === 'unlinked') {
+        showSnackbar(
+          tr(
+            'မှတ်တမ်းသိမ်းပြီး — ပြန်ဆပ်မှုမှတ်တမ်းရှိသဖြင့် အကြွေးချိတ်ဆက်မှုကိုသာ ဖြုတ်ပြီးပါပြီ',
+            'Saved — unlinked Debt (repayment history kept)'
+          ),
+          'success',
+          historyId
+        );
+      } else {
+        showSnackbar(
+          input.id ? tr('မှတ်တမ်း ပြင်ဆင်ပြီးပါပြီ', 'Transaction updated') : tr('မှတ်တမ်း ထည့်သွင်းပြီးပါပြီ', 'Transaction added'),
+          'success',
+          historyId
+        );
+      }
       return result;
     },
     [appendHistory, showSnackbar, tr, lang]
@@ -1390,10 +1660,18 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setData((prev) => {
         const existing = prev.transactions.find((t) => t.id === id);
         if (!existing) return prev;
-        // Atomically rollback any linked debt payment when deleting its transaction
+        // Atomically rollback any linked debt payment OR safely detach originating linked debt
+        const delNow = new Date().toISOString();
+        const removedDebtIds: string[] = [];
         let nextDebts = prev.debts;
-        if (existing.linkedDebtId) {
-          nextDebts = prev.debts.map((d) => {
+        const originatingDebt = prev.debts.find((d) => d.linkedTxId === id);
+        if (originatingDebt) {
+          const detached = detachOriginatingLinkedDebt(nextDebts, originatingDebt, delNow);
+          nextDebts = detached.debts;
+          if (detached.removedDebtId) removedDebtIds.push(detached.removedDebtId);
+        }
+        if (existing.linkedDebtId && !removedDebtIds.includes(existing.linkedDebtId)) {
+          nextDebts = nextDebts.map((d) => {
             if (d.id !== existing.linkedDebtId) return d;
             const remainingPayments = (d.payments || []).filter((p) => p.transactionId !== id);
             if (remainingPayments.length === (d.payments || []).length) return d;
@@ -1403,7 +1681,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
               paidAmount: nextPaid,
               settled: nextPaid >= d.amount,
               payments: remainingPayments,
-              updatedAt: new Date().toISOString(),
+              updatedAt: delNow,
             };
           });
         }
@@ -1417,13 +1695,18 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           null
         );
         historyId = meta.historyId;
+        const nextTombstones = { ...(meta.tombstones || {}) };
+        const selfDev = getDeviceId();
+        for (const dId of removedDebtIds) {
+          nextTombstones[tombstoneKey('debts', dId)] = { deletedAt: delNow, deviceId: selfDev };
+        }
         return {
           ...prev,
           debts: nextDebts,
           transactions: prev.transactions.filter((t) => t.id !== id),
           history: meta.history,
           syncQueue: meta.syncQueue,
-          tombstones: meta.tombstones,
+          tombstones: nextTombstones,
         };
       });
       showSnackbar(tr('မှတ်တမ်း ဖျက်ပြီးပါပြီ', 'Transaction deleted'), 'default', historyId);
@@ -1442,18 +1725,45 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (affected.length === 0) return prev;
         count = affected.length;
         const totalDeletedAmt = affected.reduce((s, t) => s + (Number(t.amount) || 0), 0);
-        const nextDebts = prev.debts.map((d) => {
-          const remainingPayments = (d.payments || []).filter((p) => !p.transactionId || !idSet.has(p.transactionId));
-          if (remainingPayments.length === (d.payments || []).length) return d;
-          const nextPaid = remainingPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-          return {
-            ...d,
-            paidAmount: nextPaid,
-            settled: nextPaid >= d.amount,
-            payments: remainingPayments,
-            updatedAt: new Date().toISOString(),
-          };
-        });
+        const delNow = new Date().toISOString();
+        const removedDebtIds: string[] = [];
+        const nextDebts: Debt[] = [];
+        for (const d of prev.debts) {
+          const origPayments = d.payments || [];
+          const remainingPayments = origPayments.filter((p) => !p.transactionId || !idSet.has(p.transactionId));
+          const paymentsChanged = remainingPayments.length !== origPayments.length;
+          const nextPaid = paymentsChanged
+            ? remainingPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0)
+            : Math.max(0, Number(d.paidAmount) || 0);
+
+          if (d.linkedTxId && idSet.has(d.linkedTxId)) {
+            if (remainingPayments.length === 0 && nextPaid === 0) {
+              removedDebtIds.push(d.id);
+              continue;
+            }
+            nextDebts.push({
+              ...d,
+              linkedTxId: undefined,
+              paidAmount: nextPaid,
+              settled: nextPaid >= d.amount && d.amount > 0,
+              payments: remainingPayments,
+              updatedAt: delNow,
+            });
+            continue;
+          }
+
+          if (paymentsChanged) {
+            nextDebts.push({
+              ...d,
+              paidAmount: nextPaid,
+              settled: nextPaid >= d.amount,
+              payments: remainingPayments,
+              updatedAt: delNow,
+            });
+          } else {
+            nextDebts.push(d);
+          }
+        }
         const meta = appendHistory(
           prev,
           'transaction',
@@ -1468,10 +1778,12 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         );
         historyId = meta.historyId;
         const bulkTombstones = { ...(meta.tombstones || {}) };
-        const delNow = new Date().toISOString();
         const selfDev = getDeviceId();
         for (const t of affected) {
           bulkTombstones[tombstoneKey('transactions', t.id)] = { deletedAt: delNow, deviceId: selfDev };
+        }
+        for (const dId of removedDebtIds) {
+          bulkTombstones[tombstoneKey('debts', dId)] = { deletedAt: delNow, deviceId: selfDev };
         }
         return {
           ...prev,
@@ -1849,7 +2161,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       walletId?: string,
       note?: string,
       createTx = true,
-      opts?: { date?: string; time?: string; categoryId?: string; txNo?: string; source?: Transaction['source'] }
+      opts?: { date?: string; time?: string; categoryId?: string; transactionNo?: string; txNo?: string; source?: Transaction['source'] }
     ) => {
       if (amount <= 0) return;
       const sig = `debt:${debtId}:${Math.round(amount)}:${walletId || ''}:${(note || '').trim()}`;
@@ -1883,7 +2195,8 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             note: note || `${existing.person} ${existing.type === 'receivable' ? 'received' : 'paid'}`,
             tagIds: [],
             linkedDebtId: debtId,
-            txNo: opts?.txNo || undefined,
+            transactionNo: (opts?.transactionNo ?? opts?.txNo ?? '').trim() || undefined,
+            txNo: (opts?.transactionNo ?? opts?.txNo ?? '').trim() || undefined,
             source: opts?.source || 'debt',
             createdAt: now,
             updatedAt: now,
@@ -2229,6 +2542,21 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // --- Settings ---
   const updateSettings = useCallback((partial: Partial<AppSettings>) => {
+    const touchesAvatar = hasAvatarKeys(partial as Record<string, unknown>);
+    const nextAvatarPatch = touchesAvatar
+      ? saveAvatarToStorage(
+          {
+            ...('avatarType' in partial ? { avatarType: partial.avatarType } : {}),
+            ...('avatarIcon' in partial ? { avatarIcon: partial.avatarIcon } : {}),
+            ...('avatarAnimatedId' in partial ? { avatarAnimatedId: partial.avatarAnimatedId } : {}),
+            ...('avatarColor' in partial ? { avatarColor: partial.avatarColor } : {}),
+            ...('avatarPhotoDataUrl' in partial ? { avatarPhotoDataUrl: partial.avatarPhotoDataUrl } : {}),
+            ...('avatarUpdatedAt' in partial ? { avatarUpdatedAt: partial.avatarUpdatedAt } : {}),
+          },
+          { preserveTimestamp: Boolean(partial.avatarUpdatedAt) }
+        )
+      : null;
+
     setData((prev) => {
       const syncedKeys: (keyof AppSettings)[] = [
         'profileName',
@@ -2237,27 +2565,29 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         'avatarAnimatedId',
         'avatarColor',
         'avatarPhotoDataUrl',
+        'avatarUpdatedAt',
         'themeId',
         'appIconId',
       ];
       const touchesSynced = syncedKeys.some((k) => k in partial);
       const nextQueue = touchesSynced
-        ? [
-            ...prev.syncQueue,
-            {
-              id: generateId('sq'),
-              timestamp: new Date().toISOString(),
-              entityType: 'settings' as HistoryEntityType,
-              action: 'update' as HistoryAction,
-              entityId: 'profile_settings',
-              mutationId: makeMutationId(),
-            },
-          ]
+        ? enqueueSyncItem(prev.syncQueue, {
+            id: generateId('sq'),
+            timestamp: new Date().toISOString(),
+            entityType: 'settings' as HistoryEntityType,
+            action: 'update' as HistoryAction,
+            entityId: 'profile_settings',
+            mutationId: makeMutationId(),
+          })
         : prev.syncQueue;
       return {
         ...prev,
         syncQueue: nextQueue,
-        settings: { ...prev.settings, ...partial },
+        settings: {
+          ...prev.settings,
+          ...partial,
+          ...(nextAvatarPatch ? { avatarUpdatedAt: nextAvatarPatch.avatarUpdatedAt } : {}),
+        },
       };
     });
   }, []);
@@ -2408,17 +2738,14 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 if (Array.isArray(snap.budgets)) next.budgets = snap.budgets;
                 if (Array.isArray(snap.savingsGoals)) next.savingsGoals = snap.savingsGoals;
                 next.tombstones = snap.tombstones || {};
-                next.syncQueue = [
-                  ...prev.syncQueue,
-                  {
-                    id: generateId('sq'),
-                    timestamp: nowIso,
-                    entityType: 'settings',
-                    action: 'import',
-                    entityId: 'sync_backup_restore',
-                    mutationId: makeMutationId(),
-                  },
-                ];
+                next.syncQueue = enqueueSyncItem(prev.syncQueue, {
+                  id: generateId('sq'),
+                  timestamp: nowIso,
+                  entityType: 'settings',
+                  action: 'import',
+                  entityId: 'sync_backup_restore',
+                  mutationId: makeMutationId(),
+                });
                 break;
               }
             }
@@ -2480,17 +2807,14 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         didUndo = true;
         next.history = prev.history.map((h) => (h.id === historyId ? { ...h, undone: true } : h));
-        next.syncQueue = [
-          ...prev.syncQueue,
-          {
-            id: generateId('sq'),
-            timestamp: new Date().toISOString(),
-            entityType: entry.entityType,
-            action: 'update',
-            entityId: entry.entityId,
-            mutationId: makeMutationId(),
-          },
-        ];
+        next.syncQueue = enqueueSyncItem(prev.syncQueue, {
+          id: generateId('sq'),
+          timestamp: new Date().toISOString(),
+          entityType: entry.entityType,
+          action: 'update',
+          entityId: entry.entityId,
+          mutationId: makeMutationId(),
+        });
         return next;
       });
       if (didUndo) {
@@ -2779,6 +3103,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         );
       }
 
+      const conflictSnapshotQueueIds = new Set(dataRef.current.syncQueue.map((q) => q.id));
       const pushRes = await pushFinanceWebV1(
         authSession,
         (next) => setAuthSession(next),
@@ -2843,20 +3168,22 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           dismissedDemoIds: nextState.dismissedDemoIds,
           dismissedDemoSignatures: nextState.dismissedDemoSignatures,
           history: meta.history,
-          syncQueue: [],
-          settings: {
-            ...prev.settings,
-            profileName: nextState.settings.profileName ?? prev.settings.profileName,
-            avatarType: nextState.settings.avatarType ?? prev.settings.avatarType,
-            avatarIcon: nextState.settings.avatarIcon ?? prev.settings.avatarIcon,
-            avatarAnimatedId: nextState.settings.avatarAnimatedId ?? prev.settings.avatarAnimatedId,
-            avatarColor: nextState.settings.avatarColor ?? prev.settings.avatarColor,
-            avatarPhotoDataUrl: nextState.settings.avatarPhotoDataUrl ?? prev.settings.avatarPhotoDataUrl,
-            themeId: nextState.settings.themeId ?? prev.settings.themeId,
-            appIconId: nextState.settings.appIconId ?? prev.settings.appIconId,
-            lastSyncedAt: pushRes.savedAt,
-            syncAccountEmail: authSession.user.email || prev.settings.syncAccountEmail,
-          },
+          syncQueue: ackSyncedQueueItems(prev.syncQueue, conflictSnapshotQueueIds),
+          settings: (() => {
+            const avatarResolved = resolveNewestAvatar(prev.settings, nextState.settings);
+            if (avatarResolved.winner === 'remote') {
+              saveAvatarToStorage(avatarResolved.avatar, { preserveTimestamp: true });
+            }
+            return {
+              ...prev.settings,
+              profileName: nextState.settings.profileName ?? prev.settings.profileName,
+              ...avatarResolved.avatar,
+              themeId: nextState.settings.themeId ?? prev.settings.themeId,
+              appIconId: nextState.settings.appIconId ?? prev.settings.appIconId,
+              lastSyncedAt: pushRes.savedAt,
+              syncAccountEmail: authSession.user.email || prev.settings.syncAccountEmail,
+            };
+          })(),
         };
       });
       window.setTimeout(() => {
@@ -3061,10 +3388,13 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: false, error: msg };
       }
 
-      if (!session) {
+      if (!canPerformAuthenticatedSync(session)) {
         if (silent) return { ok: false };
-        const msg = tr('အကောင့်ဝင်ရောက်ထားခြင်း မရှိပါ။', 'Not signed in.');
-        setSyncStatus('error');
+        const msg = tr(
+          'အကောင့်ဝင်ရောက်ထားခြင်း မရှိပါ — ပြောင်းလဲမှုများကို ဤစက်ထဲတွင်သာ သိမ်းဆည်းထားပါမည်။',
+          'Not signed in — changes are saved locally only.'
+        );
+        setSyncStatus('idle');
         setSyncError(msg);
         setSyncDiagnostics((prev) => ({
           ...prev,
@@ -3110,6 +3440,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setIsOnline(true);
         const remoteMeta = getEnvelopeMeta(row);
         lastRemoteRowRef.current = row;
+        const snapshotQueueIds = new Set(dataRef.current.syncQueue.map((q) => q.id));
         const plan = evaluateSyncPlan(dataRef.current, row, session.user.id, trigger);
 
         if (plan.kind === 'not_found') {
@@ -3123,9 +3454,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             );
             lastRemoteRowRef.current = result.row;
             saveSyncMeta(session.user.id, result.hash, plan.localHash, result.savedAt, result.rev);
+            markAiMemoryBackedUpState(Date.now());
             setData((prev) => ({
               ...prev,
-              syncQueue: [],
+              syncQueue: ackSyncedQueueItems(prev.syncQueue, snapshotQueueIds),
               settings: {
                 ...prev.settings,
                 lastSyncedAt: result.savedAt,
@@ -3165,7 +3497,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
           if (pushPendingAfter || silent) {
             if (pushPendingAfter && dataRef.current.syncQueue.length > 0) {
-              setData((prev) => ({ ...prev, syncQueue: [] }));
+              setData((prev) => ({ ...prev, syncQueue: reconcileSyncQueue(prev).queue }));
             }
             setSyncStatus(idleLiveStatus());
             setSyncError(null);
@@ -3235,21 +3567,25 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             demoCleared: plan.cloudState.demoCleared,
             dismissedDemoIds: plan.cloudState.dismissedDemoIds,
             dismissedDemoSignatures: plan.cloudState.dismissedDemoSignatures,
-            syncQueue: [],
-            settings: {
-              ...prev.settings,
-              profileName: plan.cloudState.settings.profileName ?? prev.settings.profileName,
-              avatarType: plan.cloudState.settings.avatarType ?? prev.settings.avatarType,
-              avatarIcon: plan.cloudState.settings.avatarIcon ?? prev.settings.avatarIcon,
-              avatarAnimatedId: plan.cloudState.settings.avatarAnimatedId ?? prev.settings.avatarAnimatedId,
-              avatarColor: plan.cloudState.settings.avatarColor ?? prev.settings.avatarColor,
-              avatarPhotoDataUrl: plan.cloudState.settings.avatarPhotoDataUrl ?? prev.settings.avatarPhotoDataUrl,
-              themeId: plan.cloudState.settings.themeId ?? prev.settings.themeId,
-              appIconId: plan.cloudState.settings.appIconId ?? prev.settings.appIconId,
-              lastSyncedAt: syncedTime,
-              syncAccountEmail: session.user.email || prev.settings.syncAccountEmail,
-            },
+            syncQueue: ackSyncedQueueItems(prev.syncQueue, snapshotQueueIds),
+            settings: (() => {
+              const avatarResolved = resolveNewestAvatar(prev.settings, plan.cloudState.settings);
+              if (avatarResolved.winner === 'remote') {
+                saveAvatarToStorage(avatarResolved.avatar, { preserveTimestamp: true });
+              }
+              return {
+                ...prev.settings,
+                profileName: plan.cloudState.settings.profileName ?? prev.settings.profileName,
+                ...avatarResolved.avatar,
+                themeId: plan.cloudState.settings.themeId ?? prev.settings.themeId,
+                appIconId: plan.cloudState.settings.appIconId ?? prev.settings.appIconId,
+                lastSyncedAt: syncedTime,
+                syncAccountEmail: session.user.email || prev.settings.syncAccountEmail,
+              };
+            })(),
+            ...(plan.cloudState.aiMemory ? { aiMemory: plan.cloudState.aiMemory } : {}),
           }));
+          applyRemoteAiMemoryIfNewer(plan.cloudState.aiMemory);
           window.setTimeout(() => {
             isApplyingRemoteRef.current = false;
           }, 250);
@@ -3312,7 +3648,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           if (!silent || dataRef.current.syncQueue.length > 0) {
             setData((prev) => ({
               ...prev,
-              syncQueue: [],
+              syncQueue: ackSyncedQueueItems(prev.syncQueue, snapshotQueueIds),
               settings: {
                 ...prev.settings,
                 lastSyncedAt: syncedTime,
@@ -3354,9 +3690,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           );
           lastRemoteRowRef.current = result.row;
           saveSyncMeta(session.user.id, result.hash, plan.localHash, result.savedAt, result.rev);
+          markAiMemoryBackedUpState(Date.now());
           setData((prev) => ({
             ...prev,
-            syncQueue: [],
+            syncQueue: ackSyncedQueueItems(prev.syncQueue, snapshotQueueIds),
             settings: {
               ...prev.settings,
               lastSyncedAt: result.savedAt,
@@ -3552,7 +3889,18 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const syncNow = useCallback(async (opts?: { silent?: boolean; sessionOverride?: AuthSession }) => {
     const silent = Boolean(opts?.silent);
     const activeSession = opts?.sessionOverride || authSession;
-    if (!activeSession) return;
+    if (!canPerformAuthenticatedSync(activeSession)) {
+      if (!silent) {
+        const msg = tr(
+          'Supabase မချိတ်ဆက်ရသေးပါ (သို့) အကောင့်မဝင်ထားသေးပါ — ပြောင်းလဲမှုများကို ဤစက်ထဲတွင်သာ သိမ်းထားပါသည်။',
+          'Supabase is not configured or signed in — changes remain queued locally.'
+        );
+        setSyncStatus('idle');
+        setSyncError(msg);
+        showSnackbar(msg, 'default');
+      }
+      return;
+    }
     if (!silent) clearPushRetry();
 
     if (!silent) {
@@ -3577,6 +3925,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     if (syncInFlightRef.current) return;
     syncInFlightRef.current = true;
+    const snapshotQueueIds = new Set(dataRef.current.syncQueue.map((q) => q.id));
     if (!silent) {
       setSyncStatus('syncing');
       setSyncError(null);
@@ -3634,21 +3983,25 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           demoCleared: plan.cloudState.demoCleared,
           dismissedDemoIds: plan.cloudState.dismissedDemoIds,
           dismissedDemoSignatures: plan.cloudState.dismissedDemoSignatures,
-          syncQueue: [],
-          settings: {
-            ...prev.settings,
-            profileName: plan.cloudState.settings.profileName ?? prev.settings.profileName,
-            avatarType: plan.cloudState.settings.avatarType ?? prev.settings.avatarType,
-            avatarIcon: plan.cloudState.settings.avatarIcon ?? prev.settings.avatarIcon,
-            avatarAnimatedId: plan.cloudState.settings.avatarAnimatedId ?? prev.settings.avatarAnimatedId,
-            avatarColor: plan.cloudState.settings.avatarColor ?? prev.settings.avatarColor,
-            avatarPhotoDataUrl: plan.cloudState.settings.avatarPhotoDataUrl ?? prev.settings.avatarPhotoDataUrl,
-            themeId: plan.cloudState.settings.themeId ?? prev.settings.themeId,
-            appIconId: plan.cloudState.settings.appIconId ?? prev.settings.appIconId,
-            lastSyncedAt: syncedTime,
-            syncAccountEmail: activeSession.user.email || prev.settings.syncAccountEmail,
-          },
+          syncQueue: ackSyncedQueueItems(prev.syncQueue, snapshotQueueIds),
+          settings: (() => {
+            const avatarResolved = resolveNewestAvatar(prev.settings, plan.cloudState.settings);
+            if (avatarResolved.winner === 'remote') {
+              saveAvatarToStorage(avatarResolved.avatar, { preserveTimestamp: true });
+            }
+            return {
+              ...prev.settings,
+              profileName: plan.cloudState.settings.profileName ?? prev.settings.profileName,
+              ...avatarResolved.avatar,
+              themeId: plan.cloudState.settings.themeId ?? prev.settings.themeId,
+              appIconId: plan.cloudState.settings.appIconId ?? prev.settings.appIconId,
+              lastSyncedAt: syncedTime,
+              syncAccountEmail: activeSession.user.email || prev.settings.syncAccountEmail,
+            };
+          })(),
+          ...(plan.cloudState.aiMemory ? { aiMemory: plan.cloudState.aiMemory } : {}),
         }));
+        applyRemoteAiMemoryIfNewer(plan.cloudState.aiMemory);
         window.setTimeout(() => {
           isApplyingRemoteRef.current = false;
         }, 250);
@@ -3696,7 +4049,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
         setData((prev) => ({
           ...prev,
-          syncQueue: [],
+          syncQueue: ackSyncedQueueItems(prev.syncQueue, snapshotQueueIds),
           settings: {
             ...prev.settings,
             lastSyncedAt: syncedTime,
@@ -3742,10 +4095,11 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
       lastRemoteRowRef.current = result.row;
       saveSyncMeta(activeSession.user.id, result.hash, plan.localHash, result.savedAt, result.rev);
+      markAiMemoryBackedUpState(Date.now());
 
       setData((prev) => ({
         ...prev,
-        syncQueue: [],
+        syncQueue: ackSyncedQueueItems(prev.syncQueue, snapshotQueueIds),
         settings: {
           ...prev.settings,
           lastSyncedAt: result.savedAt,
@@ -3803,7 +4157,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             );
             lastRemoteRowRef.current = retryRes.row;
             saveSyncMeta(activeSession.user.id, retryRes.hash, freshPlan.localHash, retryRes.savedAt, retryRes.rev);
-            setData((prev) => ({ ...prev, syncQueue: [], settings: { ...prev.settings, lastSyncedAt: retryRes.savedAt } }));
+            setData((prev) => ({ ...prev, syncQueue: ackSyncedQueueItems(prev.syncQueue, snapshotQueueIds), settings: { ...prev.settings, lastSyncedAt: retryRes.savedAt } }));
             clearPushRetry();
             setSyncStatus(idleLiveStatus());
             setSyncDiagnostics((prev) => ({ ...prev, lastRevision: retryRes.rev, lastPushedCount: retryRes.pushedCount, updatedAt: new Date().toISOString() }));
@@ -3841,6 +4195,150 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     syncNowRef.current = syncNow;
   }, [syncNow]);
 
+  const cleanStalePendingQueue = useCallback((): { removedCount: number; keptRealCount: number } => {
+    const res = reconcileSyncQueue(dataRef.current);
+    setData((prev) => {
+      const nextRes = reconcileSyncQueue(prev);
+      if (nextRes.removedCount === 0) return prev;
+      return { ...prev, syncQueue: nextRes.queue };
+    });
+    if (res.removedCount > 0) {
+      showSnackbar(
+        tr(
+          `Stale Pending ${res.removedCount} ခု ရှင်းလင်းပြီးပါပြီ (တကယ့် မပို့ရသေးသော ${res.keptRealCount} ခု ဆက်သိမ်းထားသည်)`,
+          `Cleared ${res.removedCount} stale pending item(s) (kept ${res.keptRealCount} real change(s))`
+        ),
+        'success'
+      );
+    } else if (res.keptRealCount > 0) {
+      showSnackbar(
+        tr(
+          `ဖျက်စရာ Stale Pending မရှိပါ — တကယ့် မပို့ရသေးသော ${res.keptRealCount} ခုကို လုံခြုံစွာ သိမ်းထားပါသည်။`,
+          `No stale entries found — keeping all ${res.keptRealCount} real unsynced change(s).`
+        ),
+        'default'
+      );
+    }
+    return { removedCount: res.removedCount, keptRealCount: res.keptRealCount };
+  }, [showSnackbar, tr]);
+
+  // Manual or hourly automatic AI Memory backup into finance_web_v1 (strictly allow-listed, zero secrets)
+  const backupAiMemoryNow = useCallback(
+    async (opts?: { silent?: boolean }): Promise<{ ok: boolean; error?: string }> => {
+      const silent = Boolean(opts?.silent);
+      if (!canPerformAuthenticatedSync(authSession)) {
+        return {
+          ok: false,
+          error: tr(
+            'အကောင့်ဝင်ရောက်ထားခြင်း မရှိပါ — ဤစက်ထဲတွင်သာ သိမ်းဆည်းထားပါသည်။',
+            'Not signed in — saved locally only.'
+          ),
+        };
+      }
+      if (!aiMemoryRef.current.memoryEnabled) {
+        return { ok: false, error: tr('AI Memory ကို အရင်ဖွင့်ပါ။', 'Enable AI Memory first.') };
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        const msg = tr('လိုင်းမရသေးပါ · နောက်မှ backup လုပ်မည်', 'Offline — will backup later.');
+        if (!silent) showSnackbar(msg, 'default');
+        return { ok: false, error: msg };
+      }
+      if (syncInFlightRef.current) {
+        return { ok: false, error: tr('Sync လုပ်ဆောင်နေဆဲ ဖြစ်ပါသည်...', 'Sync in progress...') };
+      }
+
+      setAiMemoryBackupBusy(true);
+      syncInFlightRef.current = true;
+      try {
+        const memPayload = toCloudAiMemoryPayload(aiMemoryRef.current);
+        const stateSnapshot: AppDataState = {
+          ...dataRef.current,
+          aiMemory: memPayload,
+        };
+        const latestRow = await fetchSupabaseSyncRow(authSession, (next) => setAuthSession(next));
+        const latestMeta = getEnvelopeMeta(latestRow);
+        const result = await pushFinanceWebV1(
+          authSession,
+          (next) => setAuthSession(next),
+          stateSnapshot,
+          latestRow,
+          { expectedRev: latestMeta.rev }
+        );
+        lastRemoteRowRef.current = result.row;
+        const nowMs = Date.now();
+        markAiMemoryBackedUpState(nowMs);
+        saveSyncMeta(
+          authSession.user.id,
+          result.hash,
+          computeCanonicalContentHash(stateSnapshot),
+          result.savedAt,
+          result.rev
+        );
+        setData((prev) => ({
+          ...prev,
+          aiMemory: memPayload,
+          settings: {
+            ...prev.settings,
+            lastSyncedAt: result.savedAt,
+          },
+        }));
+        setIsOnline(true);
+        if (!silent) {
+          showSnackbar(tr('AI Memory backup ပြီးပါပြီ။', 'AI Memory backed up.'), 'success');
+        }
+        return { ok: true };
+      } catch (err) {
+        const classified = classifySyncError(err, lang);
+        if (classified.reason === 'network') {
+          lastNetworkFailureAtRef.current = Date.now();
+          setIsOnline(false);
+        }
+        if (!silent) showSnackbar(classified.message, 'error');
+        return { ok: false, error: classified.message };
+      } finally {
+        syncInFlightRef.current = false;
+        setAiMemoryBackupBusy(false);
+      }
+    },
+    [authSession, lang, markAiMemoryBackedUpState, showSnackbar, tr]
+  );
+
+  // Hourly automatic online backup scheduler: 60s interval + startup/visibilitychange + window online event
+  useEffect(() => {
+    if (!canPerformAuthenticatedSync(authSession)) return;
+    const maybeAutoBackup = () => {
+      const browserOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+      if (
+        shouldRunHourlyMemoryBackup({
+          isLoggedIn: Boolean(authSession),
+          isOnline: browserOnline && isOnline,
+          memory: aiMemoryRef.current,
+        })
+      ) {
+        void backupAiMemoryNow({ silent: true });
+      }
+    };
+
+    // Startup check
+    maybeAutoBackup();
+
+    const intervalId = window.setInterval(maybeAutoBackup, 60_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') maybeAutoBackup();
+    };
+    const onOnline = () => {
+      setIsOnline(true);
+      maybeAutoBackup();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [authSession, backupAiMemoryNow, isOnline]);
+
   const resolvePendingSyncConflict = useCallback(
     async (choice: SyncResolutionChoice): Promise<{ ok: boolean; error?: string }> => {
       if (!authSession || !pendingSyncConflict) {
@@ -3872,7 +4370,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // --- LIVE REALTIME (WebSocket postgres_changes + broadcast + presence) ---
   // Always connect when signed in; never gate on navigator.onLine.
   useEffect(() => {
-    if (!authSession) {
+    if (!canPerformAuthenticatedSync(authSession)) {
       realtimeClientRef.current?.disconnect();
       realtimeClientRef.current = null;
       realtimeConnectedRef.current = false;
@@ -3930,7 +4428,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // --- FALLBACK POLLING (every 8s while visible; re-attempts every 20s after network error) + FOCUS / VISIBILITY / ONLINE RESYNC ---
   useEffect(() => {
-    if (!authSession) return;
+    if (!canPerformAuthenticatedSync(authSession)) return;
 
     const triggerSilentSync = (reason: SyncConflictTrigger, force = false) => {
       if (syncInFlightRef.current || pendingSyncConflict) return;
@@ -3971,7 +4469,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // --- DEBOUNCED AUTO-PUSH (1.2s) ---
   useEffect(() => {
-    if (!authSession || pendingSyncConflict || isApplyingRemoteRef.current) return;
+    if (!canPerformAuthenticatedSync(authSession) || pendingSyncConflict || isApplyingRemoteRef.current) return;
     if (data.syncQueue.length === 0) return;
 
     if (lastDebouncedPushTimerRef.current) {
@@ -4017,7 +4515,50 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const next = JSON.parse(e.newValue) as AppDataState;
         if (!next || !Array.isArray(next.wallets) || !Array.isArray(next.transactions)) return;
         isApplyingRemoteRef.current = true;
-        setData(next);
+        setData((prev) => {
+          // Never let a stale tab overwrite a newer saved avatar (dedicated storage or local state)
+          const savedAvatar = readSavedAvatarFromStorage();
+          const localBestAvatar = savedAvatar
+            ? resolveNewestAvatar(prev.settings, savedAvatar).avatar
+            : prev.settings;
+          const avatarResolved = resolveNewestAvatar(localBestAvatar, next.settings || {});
+          if (avatarResolved.winner === 'remote') {
+            saveAvatarToStorage(avatarResolved.avatar, { preserveTimestamp: true });
+          }
+
+          // Never let a stale tab overwrite a newer local wallet icon/color/note
+          const prevWalletById = new Map(prev.wallets.map((w) => [w.id, w]));
+          const parseTs = (iso?: string) => {
+            if (!iso) return 0;
+            const ms = Date.parse(iso);
+            return Number.isFinite(ms) ? ms : 0;
+          };
+          const mergedWallets = next.wallets.map((nw) => {
+            const lw = prevWalletById.get(nw.id);
+            if (!lw) return nw;
+            const lTs = parseTs(lw.updatedAt);
+            const nTs = parseTs(nw.updatedAt);
+            if (lTs > nTs) {
+              return {
+                ...nw,
+                icon: lw.icon && lw.icon.trim() ? lw.icon : nw.icon,
+                color: lw.color && lw.color.trim() ? lw.color : nw.color,
+                note: lw.note ?? nw.note,
+                updatedAt: lw.updatedAt,
+              };
+            }
+            return nw;
+          });
+
+          return {
+            ...next,
+            wallets: mergedWallets,
+            settings: {
+              ...(next.settings || prev.settings),
+              ...avatarResolved.avatar,
+            },
+          };
+        });
         setRemoteUpdateNotice((prev) => ({
           count: (prev?.count || 0) + 1,
           at: new Date().toISOString(),
@@ -4206,6 +4747,12 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     getActiveNovaKey,
     runWithGeminiKeyRotation,
     updateSettings,
+    aiMemory,
+    aiMemoryActive,
+    aiMemoryBackupBusy,
+    updateAiMemory,
+    saveReceiptMerchantMapping,
+    backupAiMemoryNow,
     demoItemCount,
     loadDemoData,
     deleteDemoData,
@@ -4229,6 +4776,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     syncNow,
     pullCloudBackup,
     resolveSyncConflict,
+    cleanStalePendingQueue,
     remoteUpdateNotice,
     dismissRemoteUpdateNotice,
     buildNovaRawSnapshot,

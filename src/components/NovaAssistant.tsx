@@ -3,6 +3,14 @@ import { MainTab, NovaAction, NovaMessage, SubSection } from '../types';
 import { useFinance } from '../context/FinanceContext';
 import { generateId } from '../utils/format';
 import { GeminiRotateError } from '../utils/apiKeys';
+import {
+  formatAiLatencyPill,
+  isSlowConnection,
+  readAiModelPref,
+  readAiModelsCache,
+  type AiCallMeta,
+} from '../utils/aiModels';
+import { buildNovaPromptMemoryContext } from '../utils/aiMemory';
 import { TransactionPreset } from './TransactionFormSheet';
 import { ApiKeyDrawer } from './ApiKeyDrawer';
 import { MSym } from './MSym';
@@ -10,6 +18,84 @@ import { AvatarDisplay } from './AvatarDisplay';
 import { SpaceIconSVG } from './SpaceIcons';
 import { NovaAvatar } from './NovaAvatar';
 import { getText } from '../i18n/translations';
+import { parseSafeNovaBlocks, type SafeInlineToken } from '../utils/safeSanitize';
+
+function renderSafeInlineTokens(tokens: SafeInlineToken[]) {
+  return tokens.map((tok, idx) => {
+    if (tok.type === 'bold') {
+      return (
+        <strong key={idx} className="font-semibold text-white">
+          {tok.value}
+        </strong>
+      );
+    }
+    if (tok.type === 'italic') {
+      return (
+        <em key={idx} className="italic">
+          {tok.value}
+        </em>
+      );
+    }
+    if (tok.type === 'code') {
+      return (
+        <code key={idx} className="rounded bg-black/35 px-1.5 py-0.5 font-mono text-xs text-cyan-200">
+          {tok.value}
+        </code>
+      );
+    }
+    if (tok.type === 'link') {
+      return (
+        <a
+          key={idx}
+          href={tok.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-cyan-300 underline underline-offset-2 hover:text-cyan-200 break-all"
+        >
+          {tok.label}
+        </a>
+      );
+    }
+    return <React.Fragment key={idx}>{tok.value}</React.Fragment>;
+  });
+}
+
+function renderSafeNovaText(text: string) {
+  const blocks = parseSafeNovaBlocks(text);
+  if (blocks.length === 0) return text;
+  return (
+    <div className="space-y-1.5">
+      {blocks.map((block, bIdx) => {
+        if (block.type === 'codeblock') {
+          return (
+            <pre
+              key={bIdx}
+              className="overflow-x-auto rounded-xl bg-black/40 p-2.5 font-mono text-xs leading-relaxed text-cyan-100"
+            >
+              <code>{block.value}</code>
+            </pre>
+          );
+        }
+        if (block.type === 'list') {
+          return (
+            <ul key={bIdx} className="list-disc space-y-1 pl-4">
+              {block.items.map((item, iIdx) => (
+                <li key={iIdx} className="break-words">
+                  {renderSafeInlineTokens(item)}
+                </li>
+              ))}
+            </ul>
+          );
+        }
+        return (
+          <p key={bIdx} className="whitespace-pre-wrap break-words">
+            {renderSafeInlineTokens(block.tokens)}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
 
 const FINANCE_CHIPS = {
   my: [
@@ -51,6 +137,8 @@ export const NovaAssistant: React.FC<{
     activeNovaKeyMask,
     runWithGeminiKeyRotation,
     showSnackbar,
+    aiMemory,
+    aiMemoryActive,
   } = useFinance();
 
   const [open, setOpen] = useState(false);
@@ -113,15 +201,31 @@ export const NovaAssistant: React.FC<{
     setLoading(true);
     setRotateNotice(null);
     try {
+      const aiPref = readAiModelPref();
+      const cachedModels = readAiModelsCache();
       const basePayload: Record<string, unknown> = {
         message: clean,
         mode,
         language: lang,
+        aiModelMode: aiPref.mode,
+        aiModelOverride: aiPref.mode === 'manual' ? aiPref.manualModel : undefined,
+        availableModels: cachedModels?.models.map((m) => m.id) || [],
+        slowConnection: isSlowConnection(),
         history: messages
           .filter((m) => m.mode === mode)
           .slice(-6)
           .map((m) => ({ role: m.role, text: m.text })),
       };
+
+      if (aiMemoryActive) {
+        basePayload.aiMemory = buildNovaPromptMemoryContext({
+          memory: aiMemory,
+          savingsGoals: data.savingsGoals,
+          transactions: data.transactions,
+          wallets: data.wallets,
+          categories: data.categories,
+        });
+      }
 
       // Finance mode ONLY: send raw snapshot (server computes exact figures). General mode sends ZERO finance data!
       if (mode === 'finance') {
@@ -162,6 +266,7 @@ export const NovaAssistant: React.FC<{
           text: json.reply || '',
           actions: mode === 'finance' && Array.isArray(json.actions) ? json.actions : [],
           timestamp: new Date().toISOString(),
+          aiMeta: json.meta as AiCallMeta | undefined,
         },
       ]);
     } catch (err) {
@@ -262,7 +367,12 @@ export const NovaAssistant: React.FC<{
       {/* Space-Style Nova Popup */}
       {open && (
         <div
-          className="nova-dialog fixed sm:inset-x-auto sm:right-6 sm:bottom-[calc(var(--bottom-nav-h)+var(--action-bar-h)+var(--safe-b)+12px)] lg:bottom-20 z-50 sm:w-[410px] sm:h-[68vh] sm:max-h-[600px] flex flex-col rounded-[28px] bg-[#0B1528] border border-cyan-400/35 shadow-2xl shadow-black/70 overflow-hidden animate-sheet-up"
+          data-modal-surface="true"
+          style={{
+            backgroundColor: 'var(--bg-dialog, #101C32)',
+            borderColor: 'var(--modal-border, rgba(34, 211, 238, 0.22))',
+          }}
+          className="nova-dialog fixed sm:inset-x-auto sm:right-6 sm:bottom-[calc(var(--bottom-nav-h)+var(--action-bar-h)+env(safe-area-inset-bottom,0px)+12px)] lg:bottom-[calc(88px+env(safe-area-inset-bottom,0px))] z-50 sm:w-[410px] sm:max-w-[calc(100vw-1.25rem)] sm:h-[68vh] sm:max-h-[calc(100dvh-110px-env(safe-area-inset-bottom,0px))] flex flex-col rounded-2xl bg-[#101C32] border border-[rgba(34,211,238,0.22)] shadow-2xl shadow-black/70 overflow-hidden animate-sheet-up"
           role="dialog"
           aria-label="Nova Assistant"
         >
@@ -288,7 +398,7 @@ export const NovaAssistant: React.FC<{
                   type="button"
                   onClick={() => setKeyDrawerOpen((v) => !v)}
                   aria-label={getText(lang, 'novaKeyDrawer')}
-                  className={`min-h-[34px] px-2 flex items-center gap-1 rounded-xl transition-colors text-xs font-mono ${
+                  className={`min-h-[44px] px-2.5 flex items-center gap-1 rounded-xl transition-colors text-xs font-mono ${
                     keyDrawerOpen ? 'bg-cyan-400/20 text-cyan-200' : 'text-slate-200 hover:bg-slate-400/10'
                   }`}
                 >
@@ -299,7 +409,7 @@ export const NovaAssistant: React.FC<{
                   type="button"
                   onClick={() => setOpen(false)}
                   aria-label={getText(lang, 'close')}
-                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-slate-400/10"
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-slate-400/10"
                 >
                   <MSym name="close" size={20} />
                 </button>
@@ -311,7 +421,7 @@ export const NovaAssistant: React.FC<{
               <button
                 type="button"
                 onClick={() => setMode('finance')}
-                className={`m3-state-layer min-h-[34px] rounded-full text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                className={`m3-state-layer min-h-[44px] rounded-full text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
                   mode === 'finance' ? 'bg-[var(--m3-secondary-container)] text-[var(--m3-on-secondary-container)]' : 'text-[var(--m3-on-surface-variant)] hover:text-white'
                 }`}
               >
@@ -321,7 +431,7 @@ export const NovaAssistant: React.FC<{
               <button
                 type="button"
                 onClick={() => setMode('general')}
-                className={`m3-state-layer min-h-[34px] rounded-full text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                className={`m3-state-layer min-h-[44px] rounded-full text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
                   mode === 'general' ? 'bg-[var(--m3-secondary-container)] text-[var(--m3-on-secondary-container)]' : 'text-[var(--m3-on-surface-variant)] hover:text-white'
                 }`}
               >
@@ -430,8 +540,13 @@ export const NovaAssistant: React.FC<{
                       : 'bg-[#152542] text-[#E8EFF8] border border-slate-400/12 rounded-bl-md'
                   }`}
                 >
-                  {m.text}
+                  {m.role === 'assistant' ? renderSafeNovaText(m.text) : m.text}
                 </div>
+                {m.role === 'assistant' && m.aiMeta && (
+                  <span className="mt-1 px-1.5 text-xs font-mono text-[#7C93B0] tabular-nums">
+                    {formatAiLatencyPill(m.aiMeta, lang)}
+                  </span>
+                )}
                 {m.actions && m.actions.length > 0 && (
                   <div className="flex flex-wrap gap-1.5 mt-2 max-w-[92%]">
                     {m.actions.map((act, idx) => (
@@ -439,7 +554,7 @@ export const NovaAssistant: React.FC<{
                         key={idx}
                         type="button"
                         onClick={() => handleActionClick(act)}
-                        className="min-h-[34px] px-3 rounded-xl bg-cyan-400/15 border border-cyan-400/35 text-cyan-200 text-xs font-medium flex items-center gap-1 hover:bg-cyan-400/25"
+                        className="min-h-[44px] px-3 rounded-xl bg-cyan-400/15 border border-cyan-400/35 text-cyan-200 text-xs font-medium flex items-center gap-1 hover:bg-cyan-400/25"
                       >
                         {act.label}
                         <MSym name="arrow_outward" size={14} />
@@ -476,13 +591,13 @@ export const NovaAssistant: React.FC<{
                 }, 220);
               }}
               placeholder={mode === 'finance' ? getText(lang, 'novaPlaceholderFin') : getText(lang, 'novaPlaceholderGen')}
-              className="flex-1 min-w-0 min-h-[42px] rounded-2xl bg-[#14233C] border border-slate-400/15 px-3.5 text-[16px] sm:text-sm text-[#E8EFF8] focus:outline-none focus:border-cyan-400 placeholder:text-[#6C82A0]"
+              className="flex-1 min-w-0 min-h-[44px] rounded-2xl bg-[#14233C] border border-slate-400/15 px-3.5 text-[16px] sm:text-sm text-[#E8EFF8] focus:outline-none focus:border-cyan-400 placeholder:text-[#6C82A0]"
             />
             <button
               type="submit"
               disabled={loading || !input.trim()}
               aria-label="Send"
-              className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-2xl bg-cyan-400 text-[#061220] hover:bg-cyan-300 disabled:opacity-40 shrink-0"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-2xl bg-cyan-400 text-[#061220] hover:bg-cyan-300 disabled:opacity-40 shrink-0"
             >
               <MSym name="send" size={19} />
             </button>

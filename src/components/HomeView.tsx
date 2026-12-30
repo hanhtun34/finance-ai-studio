@@ -77,6 +77,7 @@ export const HomeView: React.FC<{
         const amtText = String(tx.amount);
         return (
           (tx.note || '').toLowerCase().includes(q) ||
+          (tx.transactionNo || tx.txNo || '').toLowerCase().includes(q) ||
           catName.includes(q) ||
           walletName.includes(q) ||
           toWalletName.includes(q) ||
@@ -106,12 +107,12 @@ export const HomeView: React.FC<{
   }, [data.debts]);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Profile greeting chip */}
       <button
         type="button"
         onClick={onOpenProfile}
-        className="w-full flex items-center justify-between gap-3 rounded-2xl bg-[#0F1A2E] border border-slate-400/12 hover:border-cyan-400/35 px-3.5 py-2.5 text-left transition-colors"
+        className="m3-state-layer w-full min-h-[56px] flex items-center justify-between gap-3 rounded-2xl bg-[#101C32] border border-[rgba(148,163,184,0.16)] hover:border-cyan-400/35 px-4 py-3 text-left"
       >
         <div className="flex items-center gap-3 min-w-0">
           <AvatarDisplay
@@ -124,10 +125,10 @@ export const HomeView: React.FC<{
             roundedClass="rounded-xl"
           />
           <div className="min-w-0">
-            <div className="text-xs text-[#B4C6DC] leading-tight">
+            <div className="text-xs text-[#B4C6DC] leading-relaxed">
               {lang === 'en' ? 'Welcome back' : 'မင်္ဂလာပါ'}
             </div>
-            <div className="text-sm font-bold text-[#F1F5F9] truncate">{profileName}</div>
+            <div className="text-sm font-bold text-[#F1F5F9] leading-relaxed truncate">{profileName}</div>
           </div>
         </div>
         <MSym name="chevron_right" size={18} className="text-slate-400 shrink-0" />
@@ -160,8 +161,8 @@ export const HomeView: React.FC<{
 
       {/* Live Search Results */}
       {searchQuery.trim() ? (
-        <section className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-3">
-          <div className="flex items-center justify-between px-2 pb-2 text-xs text-[#9BB0C9]">
+        <section className="rounded-2xl bg-[#101C32] border border-[rgba(148,163,184,0.16)] p-4">
+          <div className="flex items-center justify-between px-1 pb-2 text-xs text-[#9BB0C9]">
             <span>{getText(lang, 'searchResults')}</span>
             <span className="tabular-nums">
               {searchResults.length} {lang === 'en' ? 'items' : 'ခု'}
@@ -185,10 +186,10 @@ export const HomeView: React.FC<{
       ) : (
         <div className="space-y-4">
           {/* 1. Hero Total Balance Card */}
-          <section className="rounded-[26px] bg-gradient-to-br from-[#122544] via-[#0F1C33] to-[#0B1629] border border-cyan-400/20 p-4 sm:p-6">
+          <section className="card-hero-elevated rounded-2xl bg-gradient-to-br from-[#15233E] via-[#101C32] to-[#0B1629] border border-[rgba(34,211,238,0.24)] p-4">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <h1 className="text-xs font-medium text-[#CBD5E1]">{getText(lang, 'totalWalletBalance')}</h1>
+                <h1 className="text-xs font-medium text-[#CBD5E1] leading-relaxed">{getText(lang, 'totalWalletBalance')}</h1>
                 <div className={`mt-1 text-2xl sm:text-4xl font-bold tabular-nums tracking-tight break-words ${getAmountToneClass(totalWalletBalance, 'text-[#F1F5F9]', 'text-[#CBD5E1]')}`}>
                   {fmtMoney(totalWalletBalance)}
                 </div>
@@ -196,7 +197,7 @@ export const HomeView: React.FC<{
               <button
                 type="button"
                 onClick={onOpenReceiptScan}
-                className="m3-tonal-chip m3-state-layer min-h-[40px] px-3.5 rounded-full text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="m3-state-layer min-h-[44px] px-4 rounded-full bg-cyan-400 text-[#061220] hover:bg-cyan-300 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <MSym name="document_scanner" size={18} />
                 {getText(lang, 'receiptScan')}
@@ -258,9 +259,13 @@ export const HomeView: React.FC<{
                 <div
                   key={'neg-' + w.id}
                   role="alert"
-                  className="mb-2.5 rounded-2xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs font-semibold text-amber-200 leading-relaxed"
+                  className="mb-2 rounded-xl border border-amber-400/25 bg-amber-500/8 px-3 py-1.5 text-xs font-medium text-amber-200/90 leading-relaxed flex items-center gap-2"
                 >
-                  ⚠ {w.name} {lang === 'en' ? 'balance is negative' : 'လက်ကျန် အနှုတ်ဖြစ်နေပါသည်'} ({fmtMoney(walletBalances[w.id] ?? 0)}) — {lang === 'en' ? 'Check opening balance or entries' : 'ကနဦးလက်ကျန် သို့မဟုတ် မှတ်တမ်းများ စစ်ဆေးပါ'}
+                  <MSym name="warning" size={14} className="text-amber-300 shrink-0" />
+                  <span className="min-w-0 truncate">
+                    {w.name}: <strong className="tabular-nums">{fmtMoney(walletBalances[w.id] ?? 0)}</strong> —{' '}
+                    {lang === 'en' ? 'Negative balance, check entries' : 'လက်ကျန် အနှုတ်ဖြစ်နေသည်'}
+                  </span>
                 </div>
               ))}
             <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 items-stretch">
@@ -272,12 +277,12 @@ export const HomeView: React.FC<{
                 return (
                   <div
                     key={w.id}
-                    className="rounded-2xl bg-[#0F1A2E] border border-slate-400/14 hover:border-cyan-400/35 px-3 py-3 text-left transition-colors min-w-0 h-full flex flex-col justify-start"
+                    className="card-wallet-elevated rounded-2xl bg-[#101C32] border border-[rgba(148,163,184,0.16)] hover:border-[rgba(34,211,238,0.32)] px-3 py-3 text-left min-w-0 h-full flex flex-col justify-start"
                   >
                     <button
                       type="button"
                       onClick={() => onNavigate('settings', 'wallets')}
-                      className="w-full text-left min-w-0"
+                      className="w-full text-left min-w-0 active:opacity-85 transition-opacity duration-150"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <WalletIconChip wallet={w} sizeClass="h-9 w-9" roundedClass="rounded-xl" iconSize={20} filled />
@@ -400,7 +405,7 @@ export const HomeView: React.FC<{
                       key={tpl.id}
                       type="button"
                       onClick={() => onOpenQuickAdd({ template: tpl })}
-                      className={`min-h-[34px] px-2.5 rounded-full border text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${accent}`}
+                      className={`min-h-[44px] px-3 rounded-full border text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 ${accent}`}
                     >
                       <MSym name="bolt" size={13} filled />
                       <span>{tpl.name}</span>
@@ -415,23 +420,23 @@ export const HomeView: React.FC<{
             )}
           </section>
 
-          {/* Prominent Demo Data Banner (below balance/wallets; disappears when no demo data) */}
+          {/* Compact Sample Data Notice (visually secondary below balance & wallets) */}
           {demoItemCount > 0 && (
             <section
-              className="rounded-2xl bg-amber-500/12 border border-amber-400/35 px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+              className="rounded-2xl bg-[#101C32] border border-amber-400/25 px-3.5 py-2.5 flex items-center justify-between gap-2.5"
               role="region"
               aria-label={getText(lang, 'demoBannerTitle')}
             >
-              <div className="flex items-start gap-2.5 min-w-0">
-                <div className="h-9 w-9 rounded-2xl bg-amber-400/18 text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
-                  <MSym name="info" size={20} filled />
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="h-8 w-8 rounded-xl bg-amber-400/12 text-amber-300 flex items-center justify-center shrink-0">
+                  <MSym name="info" size={18} />
                 </div>
                 <div className="min-w-0">
-                  <div className="text-sm font-semibold text-amber-100 leading-snug">
+                  <div className="text-xs font-semibold text-amber-100 leading-relaxed truncate">
                     {getText(lang, 'demoBannerTitle')}{' '}
-                    <span className="tabular-nums text-xs text-amber-300/90">({demoItemCount})</span>
+                    <span className="tabular-nums text-amber-300/85">({demoItemCount})</span>
                   </div>
-                  <div className="text-xs text-amber-200/90 mt-0.5 leading-snug">
+                  <div className="text-xs text-[#9BB0C9] leading-snug truncate">
                     {getText(lang, 'demoBannerDesc')}
                   </div>
                 </div>
@@ -439,7 +444,7 @@ export const HomeView: React.FC<{
               <button
                 type="button"
                 onClick={() => setConfirmDemoDeleteOpen(true)}
-                className="min-h-[40px] px-3.5 rounded-xl bg-rose-500/90 hover:bg-rose-500 active:scale-95 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap shrink-0"
+                className="m3-state-layer min-h-[44px] px-3 rounded-xl bg-rose-500/14 border border-rose-400/35 hover:bg-rose-500/22 text-rose-200 text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
               >
                 <MSym name="delete_sweep" size={16} />
                 {getText(lang, 'deleteDemoData')}
@@ -572,7 +577,7 @@ export const HomeView: React.FC<{
                   <button
                     type="button"
                     onClick={() => postRecurringRule(rule.id)}
-                    className="m3-state-layer min-h-[38px] px-3.5 rounded-full bg-amber-400 text-[#0B1220] text-xs font-semibold hover:bg-amber-300 flex items-center gap-1 whitespace-nowrap shrink-0"
+                    className="m3-state-layer min-h-[44px] px-3.5 rounded-full bg-amber-400 text-[#0B1220] text-xs font-semibold hover:bg-amber-300 flex items-center gap-1 whitespace-nowrap shrink-0"
                   >
                     <MSym name="check_circle" size={16} filled />
                     {getText(lang, 'postNow')}
@@ -624,7 +629,7 @@ export const HomeView: React.FC<{
                 onAction={demoItemCount === 0 ? loadDemoData : undefined}
               />
             ) : (
-              <div className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 divide-y divide-slate-400/10 overflow-hidden">
+              <div className="rounded-2xl bg-[#101C32] border border-[rgba(148,163,184,0.16)] divide-y divide-slate-400/10 overflow-hidden">
                 {recentTx.map((tx) => (
                   <TransactionRow
                     key={tx.id}

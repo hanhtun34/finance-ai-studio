@@ -405,21 +405,31 @@ export const IconPickerSheet: React.FC<IconPickerSheetProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[95] bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-[95] flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in"
+      style={{
+        backgroundColor: 'var(--bg-overlay, rgba(3, 7, 16, 0.72))',
+        backdropFilter: 'blur(6px)',
+        WebkitBackdropFilter: 'blur(6px)',
+      }}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-[#0F1A2E] border border-slate-700/60 shadow-2xl max-h-[88dvh] flex flex-col overflow-hidden animate-sheet-up"
+        data-modal-surface="true"
+        style={{
+          backgroundColor: 'var(--bg-dialog, #101C32)',
+          borderColor: 'var(--modal-border, rgba(34, 211, 238, 0.22))',
+        }}
+        className="w-full max-w-lg rounded-t-2xl sm:rounded-2xl bg-[#101C32] border border-[rgba(34,211,238,0.22)] shadow-2xl max-h-[88dvh] flex flex-col overflow-hidden animate-sheet-up"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 pt-4 pb-3 border-b border-slate-700/50 flex items-center justify-between shrink-0">
-          <h3 className="text-base font-bold text-slate-100">
+        <div className="px-5 pt-4 pb-3 border-b border-[rgba(148,163,184,0.16)] flex items-center justify-between shrink-0">
+          <h3 className="text-base font-bold text-slate-100 leading-relaxed">
             {title || getText(lang, 'iconPickerTitle')}
           </h3>
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-xl bg-slate-800/80 text-slate-300 flex items-center justify-center hover:bg-slate-700"
+            className="m3-state-layer min-w-[44px] min-h-[44px] rounded-full bg-[#15233E] text-slate-300 flex items-center justify-center hover:bg-slate-700"
             aria-label={getText(lang, 'cancel')}
           >
             <MSym name="close" size={18} />

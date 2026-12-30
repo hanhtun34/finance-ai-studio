@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
 import { ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid, ReferenceLine } from 'recharts';
 import { useFinance } from '../context/FinanceContext';
-import { formatCompactKs, formatMoney, getAmountToneClass, MYANMAR_MONTHS_SHORT, todayDateStr } from '../utils/format';
+import { computeUniformKsAxis, formatMoney, getAmountToneClass, MYANMAR_MONTHS_SHORT, todayDateStr } from '../utils/format';
 import { getPeriodRange, shiftPeriodAnchor } from '../utils/period';
 import { MSym } from './MSym';
 import { getText } from '../i18n/translations';
@@ -45,6 +45,11 @@ export const ForecastView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     }
     return points;
   }, [data.transactions, data.settings.salaryDay, data.settings.useSalaryPeriod, netWorth, lang, today]);
+
+  const netWorthAxis = useMemo(
+    () => computeUniformKsAxis(netWorthTrend.map((d) => d.netWorth), 5),
+    [netWorthTrend]
+  );
 
   const elapsedDays = Math.max(
     1,
@@ -94,7 +99,7 @@ export const ForecastView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         <div>
           <div className="text-xs text-[#9BB0C9]">{getText(lang, 'netWorth')}</div>
           <div className={`text-2xl font-bold tabular-nums mt-1 ${getAmountToneClass(netWorth, 'text-cyan-300', 'text-[#CBD5E1]')}`}>{fmtMoney(netWorth)}</div>
-          <div className="text-[11px] text-[#6C82A0] mt-0.5">
+          <div className="text-xs text-[#6C82A0] mt-0.5">
             {lang === 'en'
               ? 'Wallets + Savings + Receivable − Payable'
               : 'ပိုက်ဆံအိတ်များ + စုငွေပန်းတိုင်များ + ရရန် − ပေးရန်'}
@@ -137,13 +142,20 @@ export const ForecastView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       </section>
 
       {/* Net Worth Trend Chart */}
-      <section className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-4 sm:p-5">
-        <h2 className="text-sm font-semibold text-[#E8EFF8] mb-3">
-          {lang === 'en' ? '6-Month Net Worth Trend' : '၆ လအတွင်း အသားတင် ပိုင်ဆိုင်မှု ပြောင်းလဲမှု'}
-        </h2>
+      <section className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-4 sm:p-5 overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <h2 className="text-sm font-semibold text-[#E8EFF8]">
+            {lang === 'en' ? '6-Month Net Worth Trend' : '၆ လအတွင်း အသားတင် ပိုင်ဆိုင်မှု ပြောင်းလဲမှု'}
+          </h2>
+          {(lang === 'en' ? netWorthAxis.suffixEn : netWorthAxis.suffixMy) && (
+            <span className="text-xs text-[#9BB0C9] tabular-nums shrink-0">
+              {lang === 'en' ? `Unit: ${netWorthAxis.suffixEn}` : `ယူနစ်: ${netWorthAxis.suffixMy}`}
+            </span>
+          )}
+        </div>
         <div className="h-[220px] w-full min-w-0">
           <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={netWorthTrend} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
+            <AreaChart data={netWorthTrend} margin={{ top: 8, right: 18, left: 8, bottom: 4 }}>
               <defs>
                 <linearGradient id="nwGrad" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor="var(--accent)" stopOpacity={0.4} />
@@ -151,8 +163,16 @@ export const ForecastView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 </linearGradient>
               </defs>
               <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" vertical={false} />
-              <XAxis dataKey="month" interval={0} tick={{ fill: 'var(--chart-axis)', fontSize: 11 }} axisLine={false} tickLine={false} />
-              <YAxis tickFormatter={(v) => formatCompactKs(Number(v))} tick={{ fill: 'var(--chart-axis)', fontSize: 10 }} axisLine={false} tickLine={false} />
+              <XAxis dataKey="month" interval={0} padding={{ left: 14, right: 14 }} tick={{ fill: 'var(--chart-axis)', fontSize: 12, fontFamily: 'var(--font-sans)' }} axisLine={false} tickLine={false} />
+              <YAxis
+                width={62}
+                domain={netWorthAxis.domain}
+                ticks={netWorthAxis.ticks}
+                tickFormatter={(v) => netWorthAxis.formatTick(Number(v), lang)}
+                tick={{ fill: 'var(--chart-axis)', fontSize: 12 }}
+                axisLine={false}
+                tickLine={false}
+              />
               <ReferenceLine y={0} stroke="var(--chart-axis)" strokeOpacity={0.45} strokeDasharray="3 3" />
               <Tooltip
                 contentStyle={{ backgroundColor: 'var(--chart-tooltip-bg)', border: '1px solid var(--chart-tooltip-border)', borderRadius: '14px', color: 'var(--text-primary)', fontSize: '12px' }}

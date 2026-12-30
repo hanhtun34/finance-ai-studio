@@ -49,6 +49,7 @@ export const TransactionsView: React.FC<{
           .join(' ');
         return (
           (tx.note || '').toLowerCase().includes(q) ||
+          (tx.transactionNo || tx.txNo || '').toLowerCase().includes(q) ||
           wName.includes(q) ||
           cName.includes(q) ||
           tNames.includes(q) ||
@@ -111,7 +112,7 @@ export const TransactionsView: React.FC<{
             onClick={onOpenQuickAdd}
             aria-label={lang === 'en' ? 'Quick Add' : 'အမြန်ထည့်'}
             title={lang === 'en' ? 'Quick Add' : 'အမြန်ထည့်'}
-            className="min-h-[40px] w-10 rounded-2xl bg-[#0F1A2E] text-cyan-300 border border-cyan-400/25 hover:bg-[#16243D] flex items-center justify-center shrink-0"
+            className="min-h-[44px] min-w-[44px] rounded-2xl bg-[#101C32] text-cyan-300 border border-cyan-400/25 hover:bg-[#15233E] flex items-center justify-center shrink-0"
           >
             <MSym name="bolt" size={18} filled />
           </button>
@@ -120,17 +121,17 @@ export const TransactionsView: React.FC<{
             onClick={onOpenBulkAdd}
             aria-label={lang === 'en' ? 'Bulk Add' : 'စုပြုံထည့်'}
             title={lang === 'en' ? 'Bulk Add' : 'စုပြုံထည့်'}
-            className="min-h-[40px] w-10 rounded-2xl bg-[#0F1A2E] text-[#CBD5E1] border border-slate-400/15 hover:bg-[#16243D] flex items-center justify-center shrink-0"
+            className="min-h-[44px] min-w-[44px] rounded-2xl bg-[#101C32] text-[#CBD5E1] border border-[rgba(148,163,184,0.16)] hover:bg-[#15233E] flex items-center justify-center shrink-0"
           >
             <MSym name="playlist_add" size={19} />
           </button>
           <button
             type="button"
             onClick={() => (bulkMode ? exitBulkMode() : setBulkMode(true))}
-            className={`min-h-[40px] px-3 rounded-2xl text-xs font-semibold flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
+            className={`min-h-[44px] px-3 rounded-2xl text-xs font-semibold flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
               bulkMode
                 ? 'bg-cyan-400 text-[#061220] border-cyan-400'
-                : 'bg-[#0F1A2E] text-[#CBD5E1] border-slate-400/15 hover:bg-[#16243D]'
+                : 'bg-[#101C32] text-[#CBD5E1] border-[rgba(148,163,184,0.16)] hover:bg-[#15233E]'
             }`}
           >
             <MSym name={bulkMode ? 'close' : 'check_box'} size={16} />
@@ -139,10 +140,10 @@ export const TransactionsView: React.FC<{
           <button
             type="button"
             onClick={() => setFilterSheetOpen(true)}
-            className={`min-h-[40px] px-3.5 rounded-2xl text-xs font-semibold flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
+            className={`min-h-[44px] px-3.5 rounded-2xl text-xs font-semibold flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
               activeFilterCount > 0
                 ? 'bg-cyan-400/15 text-cyan-200 border-cyan-400/40'
-                : 'bg-[#0F1A2E] text-[#CBD5E1] border-slate-400/15 hover:bg-[#16243D]'
+                : 'bg-[#101C32] text-[#CBD5E1] border-[rgba(148,163,184,0.16)] hover:bg-[#15233E]'
             }`}
           >
             <MSym name="tune" size={16} />

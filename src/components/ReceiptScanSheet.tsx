@@ -2,9 +2,25 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Debt, ReceiptScanResult, Transaction, TransactionType, Wallet } from '../types';
 import { useFinance } from '../context/FinanceContext';
 import { currentTimeStr, formatKs, formatMoney, parseReceiptTime, resolveScanTime, safeParseNumber, todayDateStr } from '../utils/format';
+import {
+  type DebtAutoLinkKind,
+  type DebtAutoLinkOptions,
+  findDuplicateByTransactionNo,
+  generateClientRequestId,
+  getAutoDebtMode,
+} from '../utils/financeHelpers';
 import { GeminiRotateError } from '../utils/apiKeys';
+import {
+  FAST_MODEL,
+  classifyModelTier,
+  formatAiLatencyPill,
+  readAiModelPref,
+  type AiCallMeta,
+} from '../utils/aiModels';
+import { lookupMerchantMapping } from '../utils/aiMemory';
 import { BottomSheet } from './UI';
 import { ApiKeyDrawer } from './ApiKeyDrawer';
+import { AutoDebtLinkCard } from './AutoDebtLinkCard';
 import { MSym } from './MSym';
 import { getText } from '../i18n/translations';
 
@@ -95,23 +111,11 @@ export function matchWalletFromHint(
   return { walletId: fallbackId, detected: false };
 }
 
-function normalizeTxNo(val?: string | null): string {
-  return (val || '').trim().toLowerCase().replace(/[\s-]+/g, '');
-}
-
 export function findDuplicateByTxNo(
   txNo: string | null | undefined,
   transactions: Transaction[]
 ): Transaction | null {
-  const clean = normalizeTxNo(txNo);
-  if (!clean || clean.length < 4) return null;
-  return (
-    transactions.find((t) => {
-      if (t.txNo && normalizeTxNo(t.txNo) === clean) return true;
-      if (t.note && normalizeTxNo(t.note).includes(clean)) return true;
-      return false;
-    }) || null
-  );
+  return findDuplicateByTransactionNo(txNo, transactions);
 }
 
 export function detectDirectionFromReceipt(
@@ -249,30 +253,117 @@ export function buildReceiptNote(result: Pick<ReceiptScanResult, 'counterparty' 
   return head || notePart;
 }
 
+export function extractScannerDebtPerson(
+  extracted: Pick<ReceiptScanResult, 'counterparty' | 'merchant' | 'note'> | null | undefined,
+  note?: string
+): string {
+  const cp = (extracted?.counterparty || '').trim();
+  if (cp) return cp;
+  const merchant = (extracted?.merchant || '').trim();
+  if (merchant) return merchant;
+  const fallbackNote = (note || extracted?.note || '').trim();
+  return fallbackNote;
+}
+
+export function resolveReceiptSavePlan(params: {
+  txType: TransactionType;
+  category?: { id?: string; name?: string } | null;
+  linkedDebtId?: string;
+  applyDebtUpdate: boolean;
+  debts: Debt[];
+  autoLinkDebtEnabled: boolean;
+  debtPerson: string;
+  debtDueDate: string;
+}):
+  | { mode: 'link_existing_debt'; targetDebt: Debt }
+  | { mode: 'create_linked_debt'; debtKind: DebtAutoLinkKind; autoLinkDebt: DebtAutoLinkOptions }
+  | { mode: 'plain_tx' } {
+  const {
+    txType,
+    category,
+    linkedDebtId,
+    applyDebtUpdate,
+    debts,
+    autoLinkDebtEnabled,
+    debtPerson,
+    debtDueDate,
+  } = params;
+
+  if (txType !== 'transfer' && applyDebtUpdate && linkedDebtId) {
+    const targetDebt = debts.find((d) => d.id === linkedDebtId && !d.settled);
+    if (targetDebt) {
+      return { mode: 'link_existing_debt', targetDebt };
+    }
+  }
+
+  const autoMode = txType === 'transfer' ? null : getAutoDebtMode(category, txType);
+  if (autoMode && autoLinkDebtEnabled) {
+    return {
+      mode: 'create_linked_debt',
+      debtKind: autoMode,
+      autoLinkDebt: {
+        enabled: true,
+        person: debtPerson.trim(),
+        dueDate: debtDueDate.trim(),
+      },
+    };
+  }
+
+  return { mode: 'plain_tx' };
+}
+
+const RECEIPT_SCAN_TIMEOUT_MS = 12000;
+
 async function compressImageToBase64(file: File): Promise<{ base64: string; mimeType: string }> {
+  const maxDim = 1280;
+  const drawAndExport = (source: CanvasImageSource, origW: number, origH: number): { base64: string; mimeType: string } => {
+    let width = origW;
+    let height = origH;
+    if (width > maxDim || height > maxDim) {
+      const ratio = Math.min(maxDim / width, maxDim / height);
+      width = Math.max(1, Math.round(width * ratio));
+      height = Math.max(1, Math.round(height * ratio));
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas error');
+    }
+    // White backdrop ensures transparent PNG receipts stay crisp as JPEG
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(source, 0, 0, width, height);
+    return {
+      base64: canvas.toDataURL('image/jpeg', 0.75),
+      mimeType: 'image/jpeg',
+    };
+  };
+
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      try {
+        return drawAndExport(bitmap, bitmap.width, bitmap.height);
+      } finally {
+        bitmap.close();
+      }
+    } catch {
+      // Fallback to FileReader + Image for older mobile browsers
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
       img.onload = () => {
-        const maxDim = 1280;
-        let { width, height } = img;
-        if (width > maxDim || height > maxDim) {
-          const ratio = Math.min(maxDim / width, maxDim / height);
-          width = Math.round(width * ratio);
-          height = Math.round(height * ratio);
+        try {
+          resolve(drawAndExport(img, img.width, img.height));
+        } catch (err) {
+          reject(err);
         }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Canvas error'));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-        resolve({ base64: dataUrl, mimeType: 'image/jpeg' });
       };
       img.onerror = () => reject(new Error('Image load failed'));
       img.src = String(reader.result);
@@ -298,17 +389,28 @@ export const ReceiptScanSheet: React.FC<{
     runOversightCheck,
     activeNovaKeyMask,
     runWithGeminiKeyRotation,
+    aiMemory,
+    aiMemoryActive,
+    saveReceiptMerchantMapping,
   } = useFinance();
   const cameraRef = useRef<HTMLInputElement | null>(null);
   const uploadRef = useRef<HTMLInputElement | null>(null);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const scanCancelledRef = useRef(false);
+  const compressedRef = useRef<{ base64: string; mimeType: string } | null>(null);
+  const debtPersonEditedRef = useRef(false);
+  const clientRequestIdRef = useRef<string>(generateClientRequestId('scanreq'));
+  const savingSubmitRef = useRef(false);
 
   const [preview, setPreview] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [scanStep, setScanStep] = useState<'idle' | 'compressing' | 'reading' | 'filling'>('idle');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [rotateNotice, setRotateNotice] = useState<string | null>(null);
   const [keyDrawerOpen, setKeyDrawerOpen] = useState(false);
   const [extracted, setExtracted] = useState<ReceiptScanResult | null>(null);
+  const [scanMeta, setScanMeta] = useState<AiCallMeta | null>(null);
 
   // Editable confirmation fields — NEVER auto-saved!
   const [txType, setTxType] = useState<TransactionType>(
@@ -323,11 +425,17 @@ export const ReceiptScanSheet: React.FC<{
   const [toWalletId, setToWalletId] = useState(data.wallets[1]?.id || data.wallets[0]?.id || '');
   const [walletFromReceipt, setWalletFromReceipt] = useState(false);
   const [categoryId, setCategoryId] = useState('');
-  const [categoryHintSource, setCategoryHintSource] = useState<'none' | 'history' | 'debt'>('none');
+  const [categoryHintSource, setCategoryHintSource] = useState<'none' | 'history' | 'debt' | 'memory'>('none');
+  const [walletFromMemory, setWalletFromMemory] = useState(false);
   const [linkedDebtId, setLinkedDebtId] = useState(initialDebt?.id || '');
   const [applyDebtUpdate, setApplyDebtUpdate] = useState(Boolean(initialDebt));
   const [debtAutoMatched, setDebtAutoMatched] = useState(Boolean(initialDebt));
+  const [autoLinkDebtEnabled, setAutoLinkDebtEnabled] = useState(true);
+  const [debtPerson, setDebtPerson] = useState('');
+  const [debtDueDate, setDebtDueDate] = useState('');
   const [note, setNote] = useState('');
+  const [txNoInput, setTxNoInput] = useState('');
+  const [copiedTxNo, setCopiedTxNo] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -347,9 +455,30 @@ export const ReceiptScanSheet: React.FC<{
   }, [open, initialDebt, initialDirection, data.wallets]);
 
   const duplicateTx = useMemo(
-    () => (extracted?.transactionNo ? findDuplicateByTxNo(extracted.transactionNo, data.transactions) : null),
-    [extracted?.transactionNo, data.transactions]
+    () => (txNoInput ? findDuplicateByTransactionNo(txNoInput, data.transactions) : null),
+    [txNoInput, data.transactions]
   );
+
+  const handleCopyTxNo = async () => {
+    const val = txNoInput.trim();
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedTxNo(true);
+      window.setTimeout(() => setCopiedTxNo(false), 1600);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = val;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setCopiedTxNo(true);
+      window.setTimeout(() => setCopiedTxNo(false), 1600);
+    }
+  };
 
   const pickCategoryForType = (
     targetType: TransactionType,
@@ -374,25 +503,46 @@ export const ReceiptScanSheet: React.FC<{
       cats.find((c) => hint && c.name === hint) ||
       cats.find((c) => hint && c.name.includes(hint)) ||
       (targetType === 'expense' && hintLow && /repay|debt.*pay|အကြွေးဆပ်|အကြွေးပြန်ဆပ်/.test(hintLow)
-        ? cats.find((c) => c.id === 'c_debt_repay')
+        ? cats.find((c) => c.id === 'c_debt_repay' || c.name.includes('ပြန်ဆပ်'))
         : undefined) ||
-      (targetType === 'expense' && hintLow && /lend|loan|ငွေချေး/.test(hintLow)
-        ? cats.find((c) => c.id === 'c_lend')
+      (targetType === 'expense' && hintLow && /lend|loan|ငွေချေး|ချေးပေး/.test(hintLow)
+        ? cats.find((c) => getAutoDebtMode(c, 'expense') === 'receivable')
+        : undefined) ||
+      (targetType === 'income' && hintLow && /borrow|loan.*in|loan.*receiv|ချေးယူ/.test(hintLow)
+        ? cats.find((c) => getAutoDebtMode(c, 'income') === 'payable')
         : undefined) ||
       (targetType === 'income' && hintLow && /debt|repay|receiv|အကြွေးပြန်ရ/.test(hintLow)
-        ? cats.find((c) => c.id === 'c_debt_recv')
+        ? cats.find((c) => c.id === 'c_debt_recv' || c.name.includes('ပြန်ရ'))
         : undefined) ||
       cats[0];
     return { id: matched?.id || '', source: 'none' };
   };
 
+  useEffect(() => {
+    return () => {
+      scanCancelledRef.current = true;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
+  }, []);
+
+  const abortActiveScan = () => {
+    scanCancelledRef.current = true;
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+  };
+
   const reset = () => {
+    abortActiveScan();
+    compressedRef.current = null;
     setPreview(null);
     setLoading(false);
+    setScanStep('idle');
     setSaving(false);
     setError(null);
     setRotateNotice(null);
     setExtracted(null);
+    setScanMeta(null);
     setTxType(initialDirection || (initialDebt?.type === 'receivable' ? 'income' : 'expense'));
     setDirectionFromReceipt(false);
     setAmountRaw('');
@@ -402,16 +552,33 @@ export const ReceiptScanSheet: React.FC<{
     setWalletId(initialDebt?.walletId || findDefaultCashWalletId(data.wallets));
     setToWalletId(data.wallets[1]?.id || data.wallets[0]?.id || '');
     setWalletFromReceipt(false);
+    setWalletFromMemory(false);
     setCategoryHintSource('none');
     setLinkedDebtId(initialDebt?.id || '');
     setApplyDebtUpdate(Boolean(initialDebt));
     setDebtAutoMatched(Boolean(initialDebt));
+    setAutoLinkDebtEnabled(true);
+    setDebtPerson('');
+    setDebtDueDate('');
+    debtPersonEditedRef.current = false;
+    clientRequestIdRef.current = generateClientRequestId('scanreq');
+    savingSubmitRef.current = false;
     setNote('');
+    setTxNoInput('');
+    setCopiedTxNo(false);
   };
 
   const handleClose = () => {
     reset();
     onClose();
+  };
+
+  const handleCancelScan = () => {
+    abortActiveScan();
+    setLoading(false);
+    setScanStep('idle');
+    setRotateNotice(null);
+    setError(lang === 'en' ? 'Scan cancelled.' : 'ပြေစာစကန်ဖတ်ခြင်းကို ပယ်ဖျက်လိုက်ပါသည်။');
   };
 
   const handleDirectionChange = (next: TransactionType) => {
@@ -448,6 +615,197 @@ export const ReceiptScanSheet: React.FC<{
     }
   };
 
+  const executeReceiptScan = async (imagePayload: { base64: string; mimeType: string }) => {
+    const allCatNames = data.categories.map((c) => c.name);
+    const ownerName = data.settings.profileName?.trim() || data.settings.syncAccountName?.trim() || '';
+
+    const aiPref = readAiModelPref();
+    const scanStartedAt = performance.now();
+    setScanStep('reading');
+    const { result: json } = await runWithGeminiKeyRotation(
+      async (customApiKey) => {
+        if (scanCancelledRef.current) {
+          const cancelErr = new Error('CANCELLED') as GeminiRotateError;
+          cancelErr.code = 'CANCELLED';
+          throw cancelErr;
+        }
+        const controller = new AbortController();
+        activeAbortRef.current = controller;
+        let timedOut = false;
+        const timeoutId = window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, RECEIPT_SCAN_TIMEOUT_MS);
+
+        try {
+          const res = await fetch('/api/gemini/scan-receipt', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              imageBase64: imagePayload.base64,
+              mimeType: imagePayload.mimeType,
+              categories: allCatNames,
+              wallets: data.wallets.map((w) => w.name),
+              profileName: ownerName,
+              customApiKey,
+              aiModelMode: aiPref.mode,
+              aiModelOverride: aiPref.mode === 'manual' ? aiPref.manualModel : undefined,
+            }),
+          });
+          const dataJson = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            const err = new Error(dataJson.error || 'Receipt scan failed.') as GeminiRotateError;
+            err.status = res.status;
+            err.code = dataJson.code;
+            throw err;
+          }
+          return dataJson;
+        } catch (fetchErr: unknown) {
+          if (scanCancelledRef.current) {
+            const cancelErr = new Error('CANCELLED') as GeminiRotateError;
+            cancelErr.code = 'CANCELLED';
+            throw cancelErr;
+          }
+          if (timedOut) {
+            const timeoutErr = new Error(
+              lang === 'en'
+                ? 'Receipt scan timed out (12s). Please try again.'
+                : 'ပြေစာစကန်ဖတ်ချိန် (၁၂ စက္ကန့်) ကျော်လွန်သွားပါသည်။ ထပ်မံကြိုးစားပါ။'
+            ) as GeminiRotateError;
+            timeoutErr.status = 408;
+            timeoutErr.code = 'TIMEOUT';
+            throw timeoutErr;
+          }
+          throw fetchErr;
+        } finally {
+          window.clearTimeout(timeoutId);
+          if (activeAbortRef.current === controller) {
+            activeAbortRef.current = null;
+          }
+        }
+      },
+      (notice) => setRotateNotice(notice)
+    );
+
+    if (scanCancelledRef.current) return;
+
+    const totalClientMs = Math.max(100, Math.round(performance.now() - scanStartedAt));
+    const serverMeta = json.meta as Partial<AiCallMeta> | undefined;
+    const usedModel = typeof serverMeta?.model === 'string' && serverMeta.model ? serverMeta.model : FAST_MODEL;
+    setScanMeta({
+      model: usedModel,
+      tier: serverMeta?.tier || classifyModelTier(usedModel),
+      mode: serverMeta?.mode === 'manual' ? 'manual' : aiPref.mode,
+      elapsedMs: typeof serverMeta?.elapsedMs === 'number' ? serverMeta.elapsedMs : totalClientMs,
+      fallbackUsed: Boolean(serverMeta?.fallbackUsed),
+    });
+
+    setScanStep('filling');
+    const result = json.result as ReceiptScanResult;
+    setExtracted(result);
+    setAmountRaw(result.amount > 0 ? String(Math.round(Math.abs(result.amount))) : '');
+    const resolvedTime = resolveScanTime(result.time);
+    setDate(result.date && /^\d{4}-\d{2}-\d{2}$/.test(result.date) ? result.date : todayDateStr());
+    setTime(resolvedTime.time);
+    setTimeFromReceipt(resolvedTime.fromReceipt);
+
+    const matchedWallet = matchWalletFromReceipt(result, data.wallets);
+    const memoryMatch = aiMemoryActive
+      ? lookupMerchantMapping(aiMemory, [result.counterparty, result.merchant, result.note])
+      : null;
+    const memoryWalletValid =
+      memoryMatch?.entry.walletId && data.wallets.some((w) => w.id === memoryMatch.entry.walletId)
+        ? memoryMatch.entry.walletId
+        : null;
+
+    if (memoryWalletValid) {
+      setWalletId(memoryWalletValid);
+      setWalletFromReceipt(true);
+      setWalletFromMemory(true);
+    } else {
+      setWalletId(matchedWallet.walletId);
+      setWalletFromReceipt(matchedWallet.detected);
+      setWalletFromMemory(false);
+    }
+
+    const activeFromWalletId = memoryWalletValid || matchedWallet.walletId;
+    const matchedToWallet = result.toWalletHint
+      ? matchWalletFromHint(result.toWalletHint, data.wallets)
+      : null;
+    const defaultOtherWallet = data.wallets.find((w) => w.id !== activeFromWalletId)?.id || activeFromWalletId;
+    setToWalletId(
+      matchedToWallet?.detected && matchedToWallet.walletId !== activeFromWalletId
+        ? matchedToWallet.walletId
+        : defaultOtherWallet
+    );
+
+    // Step 2: Direction detection including self-transfer check (name OR wallet phone) + text keyword fallback
+    const detectedDir = detectDirectionFromReceipt(result, ownerName, data.wallets);
+    const fallbackDir: TransactionType =
+      initialDirection || (initialDebt?.type === 'receivable' ? 'income' : 'expense');
+    const finalDir = detectedDir || fallbackDir;
+    setTxType(finalDir);
+    setDirectionFromReceipt(Boolean(detectedDir));
+
+    // Step 4: Person / Masked Phone Debt Auto-Match (skipped for self-transfers)
+    const matchedDebt =
+      finalDir === 'transfer' ? null : initialDebt || matchDebtFromReceipt(result, data.debts, finalDir);
+    const nextDebtId = matchedDebt?.id || '';
+    setLinkedDebtId(nextDebtId);
+    setApplyDebtUpdate(Boolean(matchedDebt));
+    setDebtAutoMatched(Boolean(matchedDebt));
+
+    const isDebtCat = Boolean(nextDebtId) || Boolean(result.suggestedDebtType);
+    const memoryCatMatch =
+      finalDir !== 'transfer' && memoryMatch?.entry.category
+        ? data.categories.find(
+            (c) =>
+              c.type === finalDir &&
+              (c.name === memoryMatch.entry.category || c.id === memoryMatch.entry.category)
+          )
+        : undefined;
+    if (memoryCatMatch && !isDebtCat) {
+      setCategoryId(memoryCatMatch.id);
+      setCategoryHintSource('memory');
+    } else {
+      const picked = pickCategoryForType(finalDir, result.categoryHint, isDebtCat, result);
+      setCategoryId(picked.id);
+      setCategoryHintSource(picked.source);
+    }
+    const builtNote = buildReceiptNote(result);
+    setNote(builtNote);
+    setTxNoInput((result.transactionNo || '').trim());
+    setCopiedTxNo(false);
+    debtPersonEditedRef.current = false;
+    clientRequestIdRef.current = generateClientRequestId('scanreq');
+    savingSubmitRef.current = false;
+    setAutoLinkDebtEnabled(true);
+    setDebtPerson(extractScannerDebtPerson(result, builtNote));
+    setDebtDueDate('');
+  };
+
+  const handleRetryScan = async () => {
+    const cached = compressedRef.current;
+    if (!cached || loading) return;
+    scanCancelledRef.current = false;
+    setError(null);
+    setRotateNotice(null);
+    setExtracted(null);
+    setScanMeta(null);
+    setLoading(true);
+    try {
+      await executeReceiptScan(cached);
+    } catch (err) {
+      const e = err as GeminiRotateError;
+      if (e?.code === 'CANCELLED' || scanCancelledRef.current) return;
+      setError(err instanceof Error ? err.message : 'Receipt scan failed.');
+    } finally {
+      setLoading(false);
+      setScanStep('idle');
+    }
+  };
+
   const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -461,9 +819,14 @@ export const ReceiptScanSheet: React.FC<{
       return;
     }
 
+    abortActiveScan();
+    scanCancelledRef.current = false;
     setError(null);
+    setRotateNotice(null);
     setExtracted(null);
+    setScanMeta(null);
     setLoading(true);
+    setScanStep('compressing');
     try {
       const ov = await runOversightCheck({
         action: 'scan_receipt',
@@ -472,92 +835,29 @@ export const ReceiptScanSheet: React.FC<{
       if (!ov.allowed) {
         setError(ov.entry.reason);
         setLoading(false);
+        setScanStep('idle');
         return;
       }
 
-      const { base64, mimeType } = await compressImageToBase64(file);
-      setPreview(base64);
-      const allCatNames = data.categories.map((c) => c.name);
-      const ownerName = data.settings.profileName?.trim() || data.settings.syncAccountName?.trim() || '';
+      const compressed = await compressImageToBase64(file);
+      if (scanCancelledRef.current) return;
+      compressedRef.current = compressed;
+      setPreview(compressed.base64);
 
-      const { result: json } = await runWithGeminiKeyRotation(
-        async (customApiKey) => {
-          const res = await fetch('/api/gemini/scan-receipt', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              imageBase64: base64,
-              mimeType,
-              categories: allCatNames,
-              wallets: data.wallets.map((w) => w.name),
-              profileName: ownerName,
-              customApiKey,
-            }),
-          });
-          const dataJson = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            const err = new Error(dataJson.error || 'Receipt scan failed.') as GeminiRotateError;
-            err.status = res.status;
-            err.code = dataJson.code;
-            throw err;
-          }
-          return dataJson;
-        },
-        (notice) => setRotateNotice(notice)
-      );
-
-      const result = json.result as ReceiptScanResult;
-      setExtracted(result);
-      setAmountRaw(result.amount > 0 ? String(Math.round(Math.abs(result.amount))) : '');
-      const resolvedTime = resolveScanTime(result.time);
-      setDate(result.date && /^\d{4}-\d{2}-\d{2}$/.test(result.date) ? result.date : todayDateStr());
-      setTime(resolvedTime.time);
-      setTimeFromReceipt(resolvedTime.fromReceipt);
-
-      const matchedWallet = matchWalletFromReceipt(result, data.wallets);
-      setWalletId(matchedWallet.walletId);
-      setWalletFromReceipt(matchedWallet.detected);
-
-      const matchedToWallet = result.toWalletHint
-        ? matchWalletFromHint(result.toWalletHint, data.wallets)
-        : null;
-      const defaultOtherWallet = data.wallets.find((w) => w.id !== matchedWallet.walletId)?.id || matchedWallet.walletId;
-      setToWalletId(
-        matchedToWallet?.detected && matchedToWallet.walletId !== matchedWallet.walletId
-          ? matchedToWallet.walletId
-          : defaultOtherWallet
-      );
-
-      // Step 2: Direction detection including self-transfer check (name OR wallet phone) + text keyword fallback
-      const detectedDir = detectDirectionFromReceipt(result, ownerName, data.wallets);
-      const fallbackDir: TransactionType =
-        initialDirection || (initialDebt?.type === 'receivable' ? 'income' : 'expense');
-      const finalDir = detectedDir || fallbackDir;
-      setTxType(finalDir);
-      setDirectionFromReceipt(Boolean(detectedDir));
-
-      // Step 4: Person / Masked Phone Debt Auto-Match (skipped for self-transfers)
-      const matchedDebt =
-        finalDir === 'transfer' ? null : initialDebt || matchDebtFromReceipt(result, data.debts, finalDir);
-      const nextDebtId = matchedDebt?.id || '';
-      setLinkedDebtId(nextDebtId);
-      setApplyDebtUpdate(Boolean(matchedDebt));
-      setDebtAutoMatched(Boolean(matchedDebt));
-
-      const isDebtCat = Boolean(nextDebtId) || Boolean(result.suggestedDebtType);
-      const picked = pickCategoryForType(finalDir, result.categoryHint, isDebtCat, result);
-      setCategoryId(picked.id);
-      setCategoryHintSource(picked.source);
-      setNote(buildReceiptNote(result));
+      await executeReceiptScan(compressed);
     } catch (err) {
+      const e = err as GeminiRotateError;
+      if (e?.code === 'CANCELLED' || scanCancelledRef.current) return;
       setError(err instanceof Error ? err.message : 'Receipt scan failed.');
     } finally {
       setLoading(false);
+      setScanStep('idle');
     }
   };
 
   const handleConfirmSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving || savingSubmitRef.current) return;
     const amount = safeParseNumber(amountRaw);
     if (amount <= 0) {
       setError(lang === 'en' ? 'Amount must be greater than 0.' : 'ပမာဏသည် ၀ ထက် ကြီးရပါမည်။');
@@ -575,6 +875,7 @@ export const ReceiptScanSheet: React.FC<{
       );
       return;
     }
+    savingSubmitRef.current = true;
     setSaving(true);
     setError(null);
     const ov = await runOversightCheck({
@@ -586,42 +887,69 @@ export const ReceiptScanSheet: React.FC<{
     setSaving(false);
 
     if (!ov.allowed) {
+      savingSubmitRef.current = false;
       setError(`${getText(lang, 'novaBlockedTitle')}: ${ov.entry.reason}`);
       return;
     }
 
     const finalDate = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : todayDateStr();
     const finalTime = parseReceiptTime(time) || currentTimeStr();
-    const txNoClean = extracted?.transactionNo?.trim() || '';
+    const txNoClean = txNoInput.trim();
     const finalNote = note.trim();
+    const resolvedCategoryId =
+      txType === 'transfer' ? undefined : categoryId || data.categories.find((c) => c.type === txType)?.id;
+    const resolvedCategory = resolvedCategoryId ? data.categories.find((c) => c.id === resolvedCategoryId) : null;
+    const reqId = clientRequestIdRef.current || generateClientRequestId('scanreq');
+    clientRequestIdRef.current = reqId;
 
-    const targetDebt =
-      txType !== 'transfer' && applyDebtUpdate && linkedDebtId
-        ? data.debts.find((d) => d.id === linkedDebtId && !d.settled)
-        : null;
+    const plan = resolveReceiptSavePlan({
+      txType,
+      category: resolvedCategory,
+      linkedDebtId,
+      applyDebtUpdate,
+      debts: data.debts,
+      autoLinkDebtEnabled,
+      debtPerson,
+      debtDueDate,
+    });
 
-    if (targetDebt) {
-      recordDebtPayment(targetDebt.id, amount, walletId, finalNote || undefined, true, {
+    if (plan.mode === 'link_existing_debt') {
+      recordDebtPayment(plan.targetDebt.id, amount, walletId, finalNote || undefined, true, {
         date: finalDate,
         time: finalTime,
-        categoryId: categoryId || (targetDebt.type === 'receivable' ? 'c_debt_recv' : 'c_debt_repay'),
+        categoryId: resolvedCategoryId || (plan.targetDebt.type === 'receivable' ? 'c_debt_recv' : 'c_debt_repay'),
+        transactionNo: txNoClean || undefined,
         txNo: txNoClean || undefined,
         source: 'ai_scan',
       });
     } else {
-      saveTransaction({
-        type: txType,
-        amount,
-        walletId,
-        toWalletId: txType === 'transfer' ? toWalletId : undefined,
-        categoryId: txType === 'transfer' ? undefined : categoryId || data.categories.find((c) => c.type === txType)?.id,
-        date: finalDate,
-        time: finalTime,
-        note: finalNote,
-        tagIds: [],
-        txNo: txNoClean || undefined,
-        source: 'ai_scan',
-      });
+      saveTransaction(
+        {
+          type: txType,
+          amount,
+          walletId,
+          toWalletId: txType === 'transfer' ? toWalletId : undefined,
+          categoryId: resolvedCategoryId,
+          date: finalDate,
+          time: finalTime,
+          note: finalNote,
+          tagIds: [],
+          transactionNo: txNoClean || undefined,
+          txNo: txNoClean || undefined,
+          source: 'ai_scan',
+          clientRequestId: reqId,
+        },
+        plan.mode === 'create_linked_debt' ? { autoLinkDebt: plan.autoLinkDebt } : undefined
+      );
+    }
+
+    // Save normalized merchant -> { category, walletId } when AI Memory is active
+    if (aiMemoryActive && extracted) {
+      const merchantKeyCandidate = (extracted.counterparty || extracted.merchant || '').trim();
+      const chosenCat = resolvedCategory?.name || '';
+      if (merchantKeyCandidate && (chosenCat || walletId)) {
+        saveReceiptMerchantMapping(merchantKeyCandidate, chosenCat, walletId);
+      }
     }
 
     onSaved?.();
@@ -631,6 +959,9 @@ export const ReceiptScanSheet: React.FC<{
   const activeDebts = data.debts.filter((d) => !d.settled && d.amount - d.paidAmount > 0);
   const selectedDebt = activeDebts.find((d) => d.id === linkedDebtId) || null;
   const visibleCats = txType === 'transfer' ? [] : data.categories.filter((c) => c.type === txType);
+  const selectedCategory = txType === 'transfer' ? null : data.categories.find((c) => c.id === categoryId) || null;
+  const autoDebtMode = txType === 'transfer' ? null : getAutoDebtMode(selectedCategory, txType);
+  const showAutoDebtCard = Boolean(txType !== 'transfer' && autoDebtMode && !selectedDebt);
   const sheetTitle = initialDebt
     ? initialDebt.type === 'receivable'
       ? lang === 'en' ? 'Scan Repayment Receipt' : 'အကြွေးပြန်ရ ပြေစာ စကန်ဖတ်ရန်'
@@ -721,34 +1052,93 @@ export const ReceiptScanSheet: React.FC<{
           </div>
         )}
 
-        {loading && (
-          <div className="flex flex-col items-center justify-center py-6 text-cyan-300 gap-2">
-            <MSym name="progress_activity" size={26} className="animate-spin" />
-            <span className="text-xs font-medium">
-              {lang === 'en' ? 'Extracting receipt details...' : 'Gemini AI ဖြင့် ပြေစာဖတ်ရှုနေပါသည်...'}
-            </span>
-          </div>
-        )}
+        {loading && (() => {
+          const stepIndex = scanStep === 'compressing' ? 0 : scanStep === 'reading' ? 1 : scanStep === 'filling' ? 2 : 0;
+          const stepLabels =
+            lang === 'en'
+              ? ['Compressing image...', 'AI is reading the receipt...', 'Filling in details...']
+              : ['ပုံကို အရွယ်ချုံ့နေသည်...', 'ပြေစာကို AI ဖတ်နေသည်...', 'အချက်အလက် ဖြည့်နေသည်...'];
+          return (
+            <div className="rounded-2xl bg-[#0F1D34] border border-cyan-400/25 p-4 flex flex-col items-center gap-3">
+              <div className="flex items-center gap-2 text-cyan-300">
+                <MSym name="progress_activity" size={22} className="animate-spin shrink-0" />
+                <span className="text-xs font-semibold">{stepLabels[stepIndex]}</span>
+              </div>
+              <div className="w-full grid grid-cols-3 gap-1.5">
+                {stepLabels.map((lbl, idx) => (
+                  <div key={lbl} className="space-y-1">
+                    <div
+                      className={`h-1.5 rounded-full transition-colors ${
+                        idx <= stepIndex ? 'bg-cyan-400' : 'bg-slate-600/50'
+                      }`}
+                    />
+                    <div
+                      className={`text-[10px] text-center truncate ${
+                        idx === stepIndex ? 'text-cyan-200 font-semibold' : idx < stepIndex ? 'text-cyan-300/70' : 'text-slate-500'
+                      }`}
+                    >
+                      {idx === 0
+                        ? lang === 'en' ? 'Compress' : 'အရွယ်ချုံ့'
+                        : idx === 1
+                        ? lang === 'en' ? 'AI Read' : 'AI ဖတ်'
+                        : lang === 'en' ? 'Fill' : 'ဖြည့်သွင်း'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelScan}
+                className="min-h-[36px] px-4 rounded-xl bg-slate-500/15 border border-slate-400/25 text-slate-200 text-xs font-semibold hover:bg-slate-500/25 transition-colors"
+              >
+                {lang === 'en' ? 'Cancel' : 'ပယ်ဖျက်မည်'}
+              </button>
+            </div>
+          );
+        })()}
 
-        {error && (
-          <div className="flex items-start gap-2 rounded-2xl bg-rose-500/10 border border-rose-400/30 p-3.5 text-xs text-rose-200">
-            <MSym name="warning" size={18} className="shrink-0 mt-0.5" />
-            <span className="break-words min-w-0">{error}</span>
+        {error && !loading && (
+          <div className="rounded-2xl bg-rose-500/10 border border-rose-400/30 p-3.5 space-y-2.5 text-xs text-rose-200">
+            <div className="flex items-start gap-2">
+              <MSym name="warning" size={18} className="shrink-0 mt-0.5" />
+              <span className="break-words min-w-0">{error}</span>
+            </div>
+            {compressedRef.current && (
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={handleRetryScan}
+                  className="min-h-[34px] px-3.5 rounded-xl bg-cyan-400/20 border border-cyan-400/35 text-cyan-200 text-xs font-semibold hover:bg-cyan-400/30"
+                >
+                  {lang === 'en' ? 'Retry' : 'ပြန်စမ်းမည်'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
         {extracted && !loading && (
           <form onSubmit={handleConfirmSave} className="space-y-3 pt-1">
-            {/* Step 1: Duplicate Transaction No Warning */}
+            {scanMeta && (
+              <div className="flex items-center justify-end">
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#122038] border border-cyan-400/20 text-[10px] font-mono text-[#9BB0C9] tabular-nums">
+                  <MSym name="bolt" size={12} className="text-cyan-300 shrink-0" />
+                  <span>{formatAiLatencyPill(scanMeta, lang)}</span>
+                </span>
+              </div>
+            )}
+            {/* Duplicate Transaction No Warning */}
             {duplicateTx && (
-              <div className="flex items-start gap-2 rounded-2xl bg-amber-500/15 border border-amber-400/45 p-3 text-xs text-amber-100">
+              <div role="alert" className="flex items-start gap-2 rounded-2xl bg-amber-500/15 border border-amber-400/45 p-3 text-xs text-amber-100">
                 <MSym name="warning" size={18} filled className="text-amber-300 shrink-0 mt-0.5" />
-                <div className="min-w-0 break-words">
+                <div className="min-w-0 break-words leading-relaxed">
                   <div className="font-bold">
-                    {lang === 'en' ? 'This receipt is already recorded' : 'ဤပြေစာကို ထည့်ပြီးသားဖြစ်ပါသည်'}
+                    {lang === 'en'
+                      ? '⚠ This Transaction No. is already recorded'
+                      : '⚠ ဒီ Transaction No. ကို စာရင်းသွင်းပြီးသား ဖြစ်နေပါသည်'}
                   </div>
-                  <div className="text-[11px] text-amber-200/85 mt-0.5 tabular-nums">
-                    Tx: {extracted.transactionNo} · {duplicateTx.date} · {formatMoney(duplicateTx.amount, lang)}
+                  <div className="text-xs text-amber-200/85 mt-0.5 tabular-nums font-mono break-all">
+                    {txNoInput.trim()} · {duplicateTx.date} · {formatMoney(duplicateTx.amount, lang)}
                   </div>
                 </div>
               </div>
@@ -844,7 +1234,9 @@ export const ReceiptScanSheet: React.FC<{
                       : (lang === 'en' ? 'Wallet' : 'ပိုက်ဆံအိတ်')}
                   </span>
                   <span className={`text-[10px] truncate ${walletFromReceipt ? 'text-cyan-300' : 'text-[#6C82A0]'}`}>
-                    {walletFromReceipt
+                    {walletFromMemory
+                      ? lang === 'en' ? 'AI Memory' : 'AI မှတ်ဉာဏ်'
+                      : walletFromReceipt
                       ? lang === 'en' ? 'Auto-detected' : 'အလိုအလျောက်ရွေး'
                       : lang === 'en' ? 'Default' : 'မူလ'}
                   </span>
@@ -854,6 +1246,7 @@ export const ReceiptScanSheet: React.FC<{
                   onChange={(e) => {
                     setWalletId(e.target.value);
                     setWalletFromReceipt(false);
+                    setWalletFromMemory(false);
                   }}
                   className="w-full bg-[#16243D] text-xs text-[#E8EFF8] mt-1 focus:outline-none"
                 >
@@ -882,6 +1275,11 @@ export const ReceiptScanSheet: React.FC<{
                 <label className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-3 py-2 min-w-0">
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Category' : 'အမျိုးအစား'}</span>
+                    {categoryHintSource === 'memory' && (
+                      <span className="text-[10px] text-cyan-300 truncate">
+                        {lang === 'en' ? 'AI Memory' : 'AI မှတ်ဉာဏ်'}
+                      </span>
+                    )}
                     {categoryHintSource === 'history' && (
                       <span className="text-[10px] text-cyan-300 truncate">
                         {lang === 'en' ? 'From history' : 'မှတ်တမ်းဟောင်းမှ'}
@@ -896,8 +1294,17 @@ export const ReceiptScanSheet: React.FC<{
                   <select
                     value={categoryId}
                     onChange={(e) => {
-                      setCategoryId(e.target.value);
+                      const nextCatId = e.target.value;
+                      setCategoryId(nextCatId);
                       setCategoryHintSource('none');
+                      const nextCat = data.categories.find((c) => c.id === nextCatId);
+                      if (
+                        getAutoDebtMode(nextCat, txType) &&
+                        !debtPersonEditedRef.current &&
+                        !debtPerson.trim()
+                      ) {
+                        setDebtPerson(extractScannerDebtPerson(extracted, note));
+                      }
                     }}
                     className="w-full bg-[#16243D] text-xs text-[#E8EFF8] mt-1 focus:outline-none"
                   >
@@ -961,6 +1368,23 @@ export const ReceiptScanSheet: React.FC<{
               </div>
             )}
 
+            {showAutoDebtCard && autoDebtMode && (
+              <AutoDebtLinkCard
+                mode={autoDebtMode}
+                lang={lang}
+                enabled={autoLinkDebtEnabled}
+                onToggle={setAutoLinkDebtEnabled}
+                person={debtPerson}
+                onPersonChange={(val) => {
+                  debtPersonEditedRef.current = true;
+                  setDebtPerson(val);
+                }}
+                dueDate={debtDueDate}
+                onDueDateChange={setDebtDueDate}
+                idPrefix="scan"
+              />
+            )}
+
             <div className="grid grid-cols-2 gap-2.5">
               <label className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-3 py-2 min-w-0">
                 <span className="text-[11px] text-[#9BB0C9]">{lang === 'en' ? 'Date' : 'ရက်စွဲ'}</span>
@@ -985,6 +1409,44 @@ export const ReceiptScanSheet: React.FC<{
                   className="w-full bg-transparent text-xs text-[#E8EFF8] mt-1 focus:outline-none tabular-nums"
                 />
               </label>
+            </div>
+
+            {/* Editable Transaction No. card auto-filled from receipt scan */}
+            <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 pl-4 pr-2 py-2.5 focus-within:border-cyan-400/60 transition-colors flex items-center gap-2">
+              <div className="min-w-0 flex-1">
+                <label htmlFor="receipt-transaction-no" className="block text-xs text-[#9BB0C9] mb-1">
+                  {lang === 'en' ? 'Transaction No. (Optional)' : 'Transaction No. (ရွေးချယ်နိုင်သည်)'}
+                </label>
+                <input
+                  id="receipt-transaction-no"
+                  type="text"
+                  value={txNoInput}
+                  onChange={(e) => {
+                    setTxNoInput(e.target.value);
+                    setCopiedTxNo(false);
+                  }}
+                  placeholder={lang === 'en' ? 'e.g., 01004379030348812033' : 'ဥပမာ: 01004379030348812033'}
+                  maxLength={80}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="w-full min-w-0 bg-transparent text-sm font-mono tabular-nums text-[#E8EFF8] focus:outline-none placeholder:text-slate-500"
+                />
+              </div>
+              {txNoInput.trim().length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleCopyTxNo}
+                  aria-label={copiedTxNo ? (lang === 'en' ? 'Copied' : 'ကူးပြီးပါပြီ') : (lang === 'en' ? 'Copy Transaction No.' : 'Transaction No. ကူးမည်')}
+                  title={copiedTxNo ? (lang === 'en' ? 'Copied' : 'ကူးပြီးပါပြီ') : (lang === 'en' ? 'Copy' : 'ကူးမည်')}
+                  className={`min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center transition-colors shrink-0 border ${
+                    copiedTxNo
+                      ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                      : 'bg-[#0F1A2E] border-slate-400/20 text-cyan-300 hover:bg-cyan-400/15 hover:border-cyan-400/40'
+                  }`}
+                >
+                  <MSym name={copiedTxNo ? 'check' : 'content_copy'} size={18} />
+                </button>
+              )}
             </div>
 
             {extracted.items?.length > 0 && (
@@ -1027,6 +1489,10 @@ export const ReceiptScanSheet: React.FC<{
                   ? (lang === 'en' ? 'Checking...' : 'စစ်ဆေးနေသည်...')
                   : applyDebtUpdate && selectedDebt && txType !== 'transfer'
                   ? (lang === 'en' ? 'Confirm & Update Debt' : 'အတည်ပြု & အကြွေးနုတ်မည်')
+                  : showAutoDebtCard && autoLinkDebtEnabled
+                  ? autoDebtMode === 'receivable'
+                    ? (lang === 'en' ? 'Confirm & Add Receivable' : 'အတည်ပြု & ရရန်ထည့်မည်')
+                    : (lang === 'en' ? 'Confirm & Add Payable' : 'အတည်ပြု & ပေးရန်ထည့်မည်')
                   : (lang === 'en' ? 'Confirm & Save' : 'အတည်ပြု သိမ်းဆည်းမည်')}
               </button>
             </div>

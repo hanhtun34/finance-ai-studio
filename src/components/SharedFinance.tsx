@@ -2,6 +2,7 @@ import React from 'react';
 import { Transaction } from '../types';
 import { useFinance } from '../context/FinanceContext';
 import { formatKs, formatShortBurmeseDate } from '../utils/format';
+import { formatOriginalCurrency } from '../utils/currency';
 import { shiftPeriodAnchor } from '../utils/period';
 import { DynamicIcon } from '../utils/icons';
 import { MSym } from './MSym';
@@ -134,15 +135,27 @@ export const TransactionRow: React.FC<{
                 <span className="truncate">{sourceBadge}</span>
               </div>
             )}
+            {(tx.transactionNo || tx.txNo)?.trim() && (
+              <div className="mt-0.5 text-xs font-mono text-[#9BB0C9] tabular-nums truncate">
+                Tx: {(tx.transactionNo || tx.txNo || '').trim()}
+              </div>
+            )}
           </div>
         </div>
-        <div className={`text-sm font-semibold tabular-nums whitespace-nowrap shrink-0 ${amountClass}`}>
-          {(() => {
-            const absAmt = Math.abs(Math.round(tx.amount) || 0);
-            const prefix = absAmt === 0 ? '' : tx.type === 'income' ? '+' : tx.type === 'expense' ? '-' : '';
-            return `${prefix}${formatKs(absAmt).replace(' ကျပ်', '')}`;
-          })()}
-          <span className="text-xs font-normal text-[#B4C6DC] ml-1">{currency}</span>
+        <div className="text-right shrink-0">
+          <div className={`text-sm font-semibold tabular-nums whitespace-nowrap ${amountClass}`}>
+            {(() => {
+              const absAmt = Math.abs(Math.round(tx.amount) || 0);
+              const prefix = absAmt === 0 ? '' : tx.type === 'income' ? '+' : tx.type === 'expense' ? '-' : '';
+              return `${prefix}${formatKs(absAmt).replace(' ကျပ်', '')}`;
+            })()}
+            <span className="text-xs font-normal text-[#B4C6DC] ml-1">{currency}</span>
+          </div>
+          {tx.currency && tx.currency !== 'MMK' && tx.originalAmount && (
+            <div className="mt-0.5 inline-flex items-center px-1.5 py-0.5 rounded-md bg-amber-400/12 border border-amber-400/25 text-xs font-medium text-amber-200 tabular-nums whitespace-nowrap">
+              {formatOriginalCurrency(tx.originalAmount, tx.currency)}
+            </div>
+          )}
         </div>
       </button>
       {!selectable && onDuplicate && (

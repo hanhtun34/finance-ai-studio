@@ -3,7 +3,7 @@ export type ThemeId =
   | 'emerald-dark'
   | 'violet-dark'
   | 'rose-dark'
-  | 'amber-dark'
+  | 'cyan-silver'
   | 'ocean-dark'
   | 'teal-light'
   | 'cyan-light'
@@ -47,15 +47,15 @@ export const THEMES: ThemeDefinition[] = [
     nameEn: 'Cyan Navy (Default)',
     descMy: 'နက်ပြာနောက်ခံ · ဆိုင်ယန်နှင့် ငွေရောင်',
     descEn: 'Dark navy with cool cyan & silver',
-    metaThemeColor: '#08101E',
+    metaThemeColor: '#080E1A',
     preview: {
-      bg: '#08101E',
-      card: '#0F1A2E',
-      elevated: '#16243D',
+      bg: '#080E1A',
+      card: '#101C32',
+      elevated: '#15233E',
       accent: '#22D3EE',
       text: '#E8EFF8',
       muted: '#9BB0C9',
-      border: 'rgba(148,163,184,0.18)',
+      border: 'rgba(148,163,184,0.16)',
       positive: '#34D399',
       negative: '#FB7185',
     },
@@ -121,21 +121,21 @@ export const THEMES: ThemeDefinition[] = [
     },
   },
   {
-    id: 'amber-dark',
+    id: 'cyan-silver',
     mode: 'dark',
-    nameMy: 'Amber Gold Dark (ရွှေဝါ အနက်)',
-    nameEn: 'Amber Gold Dark',
-    descMy: 'ကျောက်နက် နောက်ခံ · ရွှေဝါရောင်',
-    descEn: 'Rich charcoal dark with warm gold',
-    metaThemeColor: '#141008',
+    nameMy: 'Cyan Silver (စိမ်းပြာ-ငွေရောင်)',
+    nameEn: 'Cyan Silver',
+    descMy: 'နက်ပြာနောက်ခံ · စိမ်းပြာနှင့် ငွေရောင်',
+    descEn: 'Dark navy with cool cyan & silver',
+    metaThemeColor: '#0A1222',
     preview: {
-      bg: '#141008',
-      card: '#211B0F',
-      elevated: '#302716',
-      accent: '#FBBF24',
-      text: '#F7F1E3',
-      muted: '#C8B99B',
-      border: 'rgba(251,191,36,0.2)',
+      bg: '#0A1222',
+      card: '#111D33',
+      elevated: '#192944',
+      accent: '#67E8F9',
+      text: '#EDF2F7',
+      muted: '#A8B8CC',
+      border: 'rgba(203,213,225,0.2)',
       positive: '#34D399',
       negative: '#FB7185',
     },
@@ -284,12 +284,29 @@ export const THEMES: ThemeDefinition[] = [
 
 const THEME_ID_SET = new Set<string>(THEMES.map((t) => t.id));
 
+const LEGACY_THEME_MIGRATIONS: Record<string, ThemeId> = {
+  'amber-dark': 'cyan-silver',
+  amber: 'cyan-silver',
+  gold: 'cyan-silver',
+  'gold-dark': 'cyan-silver',
+};
+
 export function isValidThemeId(val: unknown): val is ThemeId {
   return typeof val === 'string' && THEME_ID_SET.has(val);
 }
 
+export function isRecognizedThemeId(val: unknown): boolean {
+  return typeof val === 'string' && (THEME_ID_SET.has(val) || Object.prototype.hasOwnProperty.call(LEGACY_THEME_MIGRATIONS, val));
+}
+
 export function normalizeThemeId(val: unknown): ThemeId {
-  return isValidThemeId(val) ? val : DEFAULT_THEME_ID;
+  if (typeof val === 'string') {
+    if (THEME_ID_SET.has(val)) return val as ThemeId;
+    if (Object.prototype.hasOwnProperty.call(LEGACY_THEME_MIGRATIONS, val)) {
+      return LEGACY_THEME_MIGRATIONS[val];
+    }
+  }
+  return DEFAULT_THEME_ID;
 }
 
 export function getThemeDefinition(id: ThemeId | string | undefined): ThemeDefinition {

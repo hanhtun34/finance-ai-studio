@@ -1,12 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Transaction, TransactionType } from '../types';
+import { CurrencyCode, Transaction, TransactionType } from '../types';
 import { useFinance } from '../context/FinanceContext';
 import { BottomSheet, ConfirmDialog, FieldPickerButton } from './UI';
 import { CalculatorSheet } from './CalculatorSheet';
 import { currentTimeStr, formatBurmeseDate, formatMoney, safeParseNumber, todayDateStr } from '../utils/format';
-import { checkBudgetOverpay, findDuplicateTransaction, generateClientRequestId } from '../utils/financeHelpers';
+import {
+  checkBudgetOverpay,
+  type DebtAutoLinkOptions,
+  findDuplicateByTransactionNo,
+  findDuplicateTransaction,
+  findOriginatingLinkedDebt,
+  generateClientRequestId,
+  getAutoDebtMode,
+  getTransactionNo,
+} from '../utils/financeHelpers';
+import { convertToMmk, SUPPORTED_CURRENCIES } from '../utils/currency';
 import { DynamicIcon, WalletIconChip } from '../utils/icons';
 import { MSym } from './MSym';
+import { AutoDebtLinkCard } from './AutoDebtLinkCard';
 import { getText } from '../i18n/translations';
 import {
   buildDuplicateDraft,
@@ -27,6 +38,7 @@ export interface TransactionPreset {
   date?: string;
   time?: string;
   note?: string;
+  transactionNo?: string;
   tagIds?: string[];
 }
 
@@ -64,13 +76,19 @@ export const TransactionFormSheet: React.FC<{
 
   const [type, setType] = useState<TransactionType>('expense');
   const [amountRaw, setAmountRaw] = useState('');
+  const [selectedCurrency, setSelectedCurrency] = useState<CurrencyCode>('MMK');
   const [walletId, setWalletId] = useState('');
   const [toWalletId, setToWalletId] = useState('');
   const [categoryId, setCategoryId] = useState('');
   const [date, setDate] = useState(todayDateStr());
   const [time, setTime] = useState(currentTimeStr());
   const [note, setNote] = useState('');
+  const [transactionNo, setTransactionNo] = useState('');
+  const [copiedTxNo, setCopiedTxNo] = useState(false);
   const [tagIds, setTagIds] = useState<string[]>([]);
+  const [autoLinkDebtEnabled, setAutoLinkDebtEnabled] = useState(true);
+  const [debtPerson, setDebtPerson] = useState('');
+  const [debtDueDate, setDebtDueDate] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [calcOpen, setCalcOpen] = useState(false);
@@ -79,6 +97,7 @@ export const TransactionFormSheet: React.FC<{
     message: string;
     confirmLabel: string;
     pending: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string };
+    autoLinkDebt?: DebtAutoLinkOptions;
   } | null>(null);
   const clientRequestIdRef = useRef<string>('');
   const savingRef = useRef(false);
@@ -115,17 +134,30 @@ export const TransactionFormSheet: React.FC<{
     clientRequestIdRef.current = generateClientRequestId('txreq');
     if (editingTx) {
       setType(editingTx.type);
-      setAmountRaw(String(editingTx.amount));
+      const txCur: CurrencyCode = editingTx.currency || 'MMK';
+      setSelectedCurrency(txCur);
+      setAmountRaw(
+        txCur !== 'MMK' && editingTx.originalAmount
+          ? String(editingTx.originalAmount)
+          : String(editingTx.amount)
+      );
       setWalletId(editingTx.walletId);
       setToWalletId(editingTx.toWalletId || '');
       setCategoryId(editingTx.categoryId || '');
       setDate(editingTx.date);
       setTime(editingTx.time || currentTimeStr());
       setNote(editingTx.note || '');
+      setTransactionNo(getTransactionNo(editingTx));
+      setCopiedTxNo(false);
       setTagIds(editingTx.tagIds || []);
+      const linkedDebt = findOriginatingLinkedDebt(data.debts, editingTx);
+      setAutoLinkDebtEnabled(Boolean(linkedDebt));
+      setDebtPerson(linkedDebt?.person || '');
+      setDebtDueDate(linkedDebt?.dueDate || '');
     } else {
       const nextType = preset?.type || 'expense';
       setType(nextType);
+      setSelectedCurrency('MMK');
       setAmountRaw(preset?.amount && preset.amount > 0 ? String(Math.round(preset.amount)) : '');
       const defaultW =
         preset?.walletId ||
@@ -142,9 +174,14 @@ export const TransactionFormSheet: React.FC<{
       setDate(preset?.date || yangonTodayDateStr());
       setTime(preset?.time || yangonCurrentTimeStr());
       setNote(preset?.note || '');
+      setTransactionNo(preset?.transactionNo || '');
+      setCopiedTxNo(false);
       setTagIds(preset?.tagIds || []);
+      setAutoLinkDebtEnabled(true);
+      setDebtPerson('');
+      setDebtDueDate('');
     }
-  }, [open, editingTx, preset, data.wallets, data.categories, entryMemory, remoteUpdateNotice?.count]);
+  }, [open, editingTx, preset, data.wallets, data.categories, data.debts, entryMemory, remoteUpdateNotice?.count]);
 
   useEffect(() => {
     if (!open || !remoteUpdateNotice) return;
@@ -156,6 +193,18 @@ export const TransactionFormSheet: React.FC<{
   const selectedWallet = data.wallets.find((w) => w.id === walletId);
   const selectedToWallet = data.wallets.find((w) => w.id === toWalletId);
   const selectedCategory = data.categories.find((c) => c.id === categoryId);
+  const debtAutoLinkKind = useMemo(
+    () => getAutoDebtMode(selectedCategory, type),
+    [selectedCategory, type]
+  );
+  const existingLinkedDebt = useMemo(() => {
+    if (!editingTx) return undefined;
+    return findOriginatingLinkedDebt(data.debts, editingTx);
+  }, [editingTx, data.debts]);
+  const existingLinkedHasPayments = Boolean(
+    existingLinkedDebt &&
+      ((existingLinkedDebt.payments || []).length > 0 || (Number(existingLinkedDebt.paidAmount) || 0) > 0)
+  );
   const filteredCategories = useMemo(
     () => data.categories.filter((c) => c.type === (type === 'income' ? 'income' : 'expense')),
     [data.categories, type]
@@ -172,14 +221,44 @@ export const TransactionFormSheet: React.FC<{
     .map((id) => data.tags.find((t) => t.id === id)?.name)
     .filter((n): n is string => Boolean(n));
 
+  const dupTxNoMatch = useMemo(
+    () => findDuplicateByTransactionNo(transactionNo, data.transactions, editingTx?.id),
+    [transactionNo, data.transactions, editingTx?.id]
+  );
+
+  const handleCopyTxNo = async () => {
+    const val = transactionNo.trim();
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedTxNo(true);
+      window.setTimeout(() => setCopiedTxNo(false), 1600);
+    } catch {
+      // Fallback for older webviews
+      const ta = document.createElement('textarea');
+      ta.value = val;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setCopiedTxNo(true);
+      window.setTimeout(() => setCopiedTxNo(false), 1600);
+    }
+  };
+
   const typeLabel =
     type === 'income' ? getText(lang, 'income') : type === 'expense' ? getText(lang, 'expense') : getText(lang, 'transfer');
   const typeColor = type === 'income' ? '#34D399' : type === 'expense' ? '#FB7185' : '#22D3EE';
 
-  const commitSave = (payload: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }) => {
+  const commitSave = (
+    payload: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
+    autoLinkDebt?: DebtAutoLinkOptions
+  ) => {
     if (savingRef.current) return;
     savingRef.current = true;
-    saveTransaction(payload);
+    saveTransaction(payload, autoLinkDebt ? { autoLinkDebt } : undefined);
     setWarningDialog(null);
     onClose();
   };
@@ -206,16 +285,22 @@ export const TransactionFormSheet: React.FC<{
       return;
     }
 
+    const converted = convertToMmk(amount, selectedCurrency, data.settings.fxRates);
     const payload: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'> & { id?: string } = {
       id: editingTx?.id,
       type,
-      amount,
+      amount: converted.amountMmk,
+      currency: converted.currency !== 'MMK' ? converted.currency : undefined,
+      originalAmount: converted.currency !== 'MMK' ? converted.originalAmount : undefined,
+      fxRateToMmk: converted.currency !== 'MMK' ? converted.rateUsed : undefined,
       walletId,
       toWalletId: type === 'transfer' ? toWalletId : undefined,
       categoryId: type !== 'transfer' ? categoryId : undefined,
       date: date || todayDateStr(),
       time: time || currentTimeStr(),
       note: note.trim(),
+      transactionNo: transactionNo.trim() || undefined,
+      txNo: transactionNo.trim() || undefined,
       tagIds,
       clientRequestId: editingTx?.id ? undefined : clientRequestIdRef.current || generateClientRequestId('txreq'),
     };
@@ -263,17 +348,27 @@ export const TransactionFormSheet: React.FC<{
       }
     }
 
+    const autoLinkDebt: DebtAutoLinkOptions | undefined =
+      debtAutoLinkKind || existingLinkedDebt
+        ? {
+            enabled: Boolean(debtAutoLinkKind && autoLinkDebtEnabled),
+            person: debtPerson.trim(),
+            dueDate: debtDueDate.trim(),
+          }
+        : undefined;
+
     if (warnings.length > 0) {
       setWarningDialog({
         title: dup ? getText(lang, 'dupWarningTitle') : getText(lang, 'overpayWarningTitle'),
         message: warnings.join('\n\n'),
         confirmLabel: getText(lang, 'saveAnyway'),
         pending: payload,
+        autoLinkDebt,
       });
       return;
     }
 
-    commitSave(payload);
+    commitSave(payload, autoLinkDebt);
   };
 
   const handleQuickAddTag = () => {
@@ -324,16 +419,39 @@ export const TransactionFormSheet: React.FC<{
             </button>
           )}
 
-          {/* Amount input with tap-to-open Calculator keypad */}
-          <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-3 focus-within:border-cyan-400/60 transition-colors">
-            <label className="block text-xs text-[#9BB0C9] mb-1">
-              {lang === 'en' ? 'Amount (Ks) *' : 'ပမာဏ (ကျပ်) *'}
-            </label>
+          {/* Amount input with currency picker & tap-to-open Calculator keypad */}
+          <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 px-4 py-3 focus-within:border-cyan-400/60 transition-colors space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-xs text-[#9BB0C9]">
+                {selectedCurrency === 'MMK'
+                  ? lang === 'en' ? 'Amount (Ks) *' : 'ပမာဏ (ကျပ်) *'
+                  : lang === 'en' ? `Amount (${selectedCurrency}) *` : `ပမာဏ (${selectedCurrency}) *`}
+              </label>
+              <div className="flex items-center gap-1 flex-wrap">
+                {SUPPORTED_CURRENCIES.map((cur) => {
+                  const active = selectedCurrency === cur;
+                  return (
+                    <button
+                      key={cur}
+                      type="button"
+                      onClick={() => setSelectedCurrency(cur)}
+                      className={`min-h-[32px] px-2.5 rounded-lg text-xs font-semibold border transition-colors ${
+                        active
+                          ? 'bg-cyan-400 text-[#061220] border-cyan-400'
+                          : 'bg-[#0F1A2E] text-[#CBD5E1] border-slate-400/15 hover:border-cyan-400/40'
+                      }`}
+                    >
+                      {cur}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
             <div className="flex items-center gap-2">
               <input
                 type="number"
                 inputMode="decimal"
-                min="1"
+                min="0.01"
                 step="any"
                 value={amountRaw}
                 onChange={(e) => {
@@ -341,18 +459,29 @@ export const TransactionFormSheet: React.FC<{
                   setError(null);
                 }}
                 placeholder="0"
-                aria-label={lang === 'en' ? 'Amount in Ks' : 'ပမာဏ (ကျပ်)'}
+                aria-label={lang === 'en' ? `Amount in ${selectedCurrency}` : `ပမာဏ (${selectedCurrency})`}
                 className="flex-1 min-w-0 bg-transparent text-2xl font-bold text-[#E8EFF8] tabular-nums focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 rounded-lg placeholder:text-slate-500"
               />
               <button
                 type="button"
                 onClick={() => setCalcOpen(true)}
                 aria-label={getText(lang, 'calculatorTitle')}
-                className="h-10 w-10 rounded-xl bg-cyan-400/15 border border-cyan-400/30 text-cyan-300 flex items-center justify-center hover:bg-cyan-400/25 shrink-0"
+                className="h-11 w-11 rounded-xl bg-cyan-400/15 border border-cyan-400/30 text-cyan-300 flex items-center justify-center hover:bg-cyan-400/25 shrink-0"
               >
                 <MSym name="calculate" size={20} />
               </button>
             </div>
+            {selectedCurrency !== 'MMK' && (() => {
+              const rawAmt = safeParseNumber(amountRaw);
+              const conv = convertToMmk(rawAmt, selectedCurrency, data.settings.fxRates);
+              return (
+                <div className="text-xs text-cyan-300 tabular-nums pt-0.5">
+                  {rawAmt > 0
+                    ? `≈ ${fmtMoney(conv.amountMmk)} (1 ${selectedCurrency} = ${conv.rateUsed} ${lang === 'en' ? 'Ks' : 'ကျပ်'})`
+                    : `1 ${selectedCurrency} = ${conv.rateUsed} ${lang === 'en' ? 'Ks' : 'ကျပ်'}`}
+                </div>
+              );
+            })()}
           </div>
 
           {/* All pickers hidden until tapped */}
@@ -396,13 +525,31 @@ export const TransactionFormSheet: React.FC<{
               )}
             </div>
           ) : (
-            <FieldPickerButton
-              label={lang === 'en' ? 'Category *' : 'အသုံးစရိတ် / ဝင်ငွေ အမျိုးအစား *'}
-              valueText={selectedCategory?.name || ''}
-              accentColor={selectedCategory?.color}
-              icon={<DynamicIcon name={selectedCategory?.icon || 'layers'} size={22} filled />}
-              onClick={() => setPickerOpen('category')}
-            />
+            <div className="space-y-2.5">
+              <FieldPickerButton
+                label={lang === 'en' ? 'Category *' : 'အသုံးစရိတ် / ဝင်ငွေ အမျိုးအစား *'}
+                valueText={selectedCategory?.name || ''}
+                accentColor={selectedCategory?.color}
+                icon={<DynamicIcon name={selectedCategory?.icon || 'layers'} size={22} filled />}
+                onClick={() => setPickerOpen('category')}
+              />
+
+              {/* Auto-link lending/borrowing inline card */}
+              {debtAutoLinkKind && (
+                <AutoDebtLinkCard
+                  mode={debtAutoLinkKind}
+                  lang={lang}
+                  enabled={autoLinkDebtEnabled}
+                  onToggle={setAutoLinkDebtEnabled}
+                  person={debtPerson}
+                  onPersonChange={setDebtPerson}
+                  dueDate={debtDueDate}
+                  onDueDateChange={setDebtDueDate}
+                  idPrefix="tx"
+                  hasExistingPayments={existingLinkedHasPayments}
+                />
+              )}
+            </div>
           )}
 
           <FieldPickerButton
@@ -411,6 +558,67 @@ export const TransactionFormSheet: React.FC<{
             icon={<MSym name="calendar_today" size={19} className="text-cyan-300" />}
             onClick={() => setPickerOpen('date')}
           />
+
+          {/* Optional Transaction No. card right below Date & Time */}
+          <div className="space-y-1.5">
+            <div className="rounded-2xl bg-[#16243D] border border-slate-400/15 pl-4 pr-2 py-2.5 focus-within:border-cyan-400/60 transition-colors flex items-center gap-2">
+              <div className="min-w-0 flex-1">
+                <label
+                  htmlFor="tx-form-transaction-no"
+                  className="block text-xs text-[#9BB0C9] mb-1"
+                >
+                  {lang === 'en' ? 'Transaction No. (Optional)' : 'Transaction No. (ရွေးချယ်နိုင်သည်)'}
+                </label>
+                <input
+                  id="tx-form-transaction-no"
+                  type="text"
+                  value={transactionNo}
+                  onChange={(e) => {
+                    setTransactionNo(e.target.value);
+                    setCopiedTxNo(false);
+                  }}
+                  placeholder={lang === 'en' ? 'e.g., 01004379030348812033' : 'ဥပမာ: 01004379030348812033'}
+                  maxLength={80}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="w-full min-w-0 bg-transparent text-sm font-mono tabular-nums text-[#E8EFF8] focus:outline-none placeholder:text-slate-500"
+                />
+              </div>
+              {transactionNo.trim().length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleCopyTxNo}
+                  aria-label={copiedTxNo ? (lang === 'en' ? 'Copied' : 'ကူးပြီးပါပြီ') : (lang === 'en' ? 'Copy Transaction No.' : 'Transaction No. ကူးမည်')}
+                  title={copiedTxNo ? (lang === 'en' ? 'Copied' : 'ကူးပြီးပါပြီ') : (lang === 'en' ? 'Copy' : 'ကူးမည်')}
+                  className={`min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center transition-colors shrink-0 border ${
+                    copiedTxNo
+                      ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                      : 'bg-[#0F1A2E] border-slate-400/20 text-cyan-300 hover:bg-cyan-400/15 hover:border-cyan-400/40'
+                  }`}
+                >
+                  <MSym name={copiedTxNo ? 'check' : 'content_copy'} size={18} />
+                </button>
+              )}
+            </div>
+            {dupTxNoMatch && (
+              <div
+                role="alert"
+                className="rounded-xl bg-amber-500/15 border border-amber-400/45 px-3 py-2 flex items-start gap-2 text-xs text-amber-100"
+              >
+                <MSym name="warning" size={16} filled className="text-amber-300 shrink-0 mt-0.5" />
+                <div className="min-w-0 break-words leading-relaxed">
+                  <div className="font-semibold">
+                    {lang === 'en'
+                      ? '⚠ This Transaction No. is already recorded'
+                      : '⚠ ဒီ Transaction No. ကို စာရင်းသွင်းပြီးသား ဖြစ်နေပါသည်'}
+                  </div>
+                  <div className="text-xs text-amber-200/85 tabular-nums mt-0.5">
+                    {dupTxNoMatch.date} · {fmtMoney(dupTxNoMatch.amount)}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
 
           <FieldPickerButton
             label={lang === 'en' ? 'Tags (Optional)' : 'Tag များ (ရွေးချယ်နိုင်သည်)'}
@@ -762,7 +970,15 @@ export const TransactionFormSheet: React.FC<{
         open={confirmDelete}
         title={lang === 'en' ? 'Delete Transaction' : 'မှတ်တမ်း ဖျက်ရန်'}
         message={
-          lang === 'en'
+          existingLinkedDebt
+            ? existingLinkedHasPayments
+              ? lang === 'en'
+                ? `Delete this transaction? The linked Debt (${existingLinkedDebt.person}) has repayment history, so it will only be unlinked and kept.`
+                : `ဤမှတ်တမ်းကို ဖျက်လိုက်ပါမည်။ ချိတ်ဆက်ထားသော အကြွေး (${existingLinkedDebt.person}) တွင် ပြန်ဆပ်မှုမှတ်တမ်းရှိသဖြင့် ချိတ်ဆက်မှုသာ ဖြုတ်ပေးပါမည်။`
+              : lang === 'en'
+              ? `Delete this transaction and its linked Debt entry (${existingLinkedDebt.person})?`
+              : `ဤမှတ်တမ်းနှင့် ချိတ်ဆက်ထားသော အကြွေးစာရင်း (${existingLinkedDebt.person}) ကိုပါ အတူဖျက်လိုက်ပါမည်။`
+            : lang === 'en'
             ? 'Delete this transaction? You can undo from the snackbar or History.'
             : 'ဤမှတ်တမ်းကို ဖျက်လိုက်ပါမည်။ ပြန်ယူမည် (Undo) ဖြင့် ပြန်ယူနိုင်ပါသည်။'
         }
@@ -781,7 +997,7 @@ export const TransactionFormSheet: React.FC<{
         message={warningDialog?.message || ''}
         confirmLabel={warningDialog?.confirmLabel || getText(lang, 'confirm')}
         onConfirm={() => {
-          if (warningDialog) commitSave(warningDialog.pending);
+          if (warningDialog) commitSave(warningDialog.pending, warningDialog.autoLinkDebt);
         }}
         onCancel={() => setWarningDialog(null)}
       />

@@ -29,17 +29,17 @@ const SectionHeader: React.FC<{
           type="button"
           onClick={onBack}
           aria-label={getText(lang, 'back')}
-          className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-[#0F1A2E] border border-slate-400/15 text-[#CBD5E1] hover:text-cyan-300 shrink-0"
+          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#101C32] border border-[rgba(148,163,184,0.16)] text-[#CBD5E1] hover:text-cyan-300 shrink-0"
         >
           <MSym name="arrow_back" size={20} />
         </button>
-        <h1 className="text-base sm:text-lg font-bold text-[#E8EFF8] truncate">{title}</h1>
+        <h1 className="text-base sm:text-lg font-bold text-[#E8EFF8] leading-relaxed truncate">{title}</h1>
       </div>
       {actionLabel && onAction && (
         <button
           type="button"
           onClick={onAction}
-          className="min-h-[40px] px-3.5 rounded-2xl bg-cyan-400 text-[#061220] text-xs font-bold flex items-center gap-1 hover:bg-cyan-300 whitespace-nowrap shrink-0"
+          className="min-h-[44px] px-3.5 rounded-2xl bg-cyan-400 text-[#061220] text-xs font-bold flex items-center gap-1 hover:bg-cyan-300 whitespace-nowrap shrink-0"
         >
           <MSym name="add" size={16} /> {actionLabel}
         </button>
@@ -82,7 +82,7 @@ export const WalletsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
     setEditing(w);
     setName(w.name);
     setOpeningRaw(String(w.openingBalance));
-    setIcon(w.icon);
+    setIcon(w.icon && w.icon.trim() ? w.icon : 'account_balance_wallet');
     setColor(w.color);
     setNote(w.note || '');
     setErr(null);
@@ -98,10 +98,11 @@ export const WalletsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
     saveWallet({
       id: editing?.id,
       name: name.trim(),
-      icon,
+      icon: icon && icon.trim() ? icon.trim() : 'account_balance_wallet',
       color,
       openingBalance: safeParseNumber(openingRaw),
       note: note.trim(),
+      updatedAt: new Date().toISOString(),
     });
     setSheetOpen(false);
   };
@@ -109,7 +110,7 @@ export const WalletsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
   return (
     <div>
       <SectionHeader title={getText(lang, 'wallets')} onBack={onBack} actionLabel={getText(lang, 'add')} onAction={openNew} />
-      <div className="rounded-[24px] bg-gradient-to-r from-[#122544] to-[#0F1C33] border border-cyan-400/20 p-5 mb-4">
+      <div className="rounded-2xl bg-gradient-to-r from-[#15233E] to-[#101C32] border border-cyan-400/20 p-4 mb-4">
         <div className="text-xs text-[#9BB0C9]">{getText(lang, 'totalWalletBalance')}</div>
         <div className={`text-2xl font-bold tabular-nums mt-1 ${getAmountToneClass(totalWalletBalance, 'text-cyan-300', 'text-[#CBD5E1]')}`}>
           {fmtMoney(totalWalletBalance)}
@@ -143,7 +144,7 @@ export const WalletsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
                 }}
                 aria-label={lang === 'en' ? 'Adjust balance' : 'လက်ကျန်ညှိရန်'}
                 title={lang === 'en' ? 'Adjust Balance' : 'လက်ကျန်ညှိရန်'}
-                className="min-h-[34px] px-2.5 rounded-xl bg-cyan-400/12 border border-cyan-400/25 text-cyan-200 text-[11px] font-semibold flex items-center gap-1 hover:bg-cyan-400/20"
+                className="min-h-[44px] px-2.5 rounded-xl bg-cyan-400/12 border border-cyan-400/25 text-cyan-200 text-xs font-semibold flex items-center gap-1 hover:bg-cyan-400/20"
               >
                 <MSym name="tune" size={15} />
                 <span className="hidden sm:inline">{lang === 'en' ? 'Adjust' : 'လက်ကျန်ညှိ'}</span>
@@ -209,13 +210,7 @@ export const WalletsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
         title={getText(lang, 'iconPickerTitle')}
         lang={lang}
         showAnimatedWallets
-        defaultIcon={
-          editing?.id === 'w_cash'
-            ? 'payments'
-            : editing?.id === 'w_bank'
-            ? 'account_balance'
-            : 'account_balance_wallet'
-        }
+        defaultIcon={editing?.icon && editing.icon.trim() ? editing.icon : 'account_balance_wallet'}
         onSelect={(sym) => setIcon(sym)}
         onClose={() => setPickerOpen(null)}
       />

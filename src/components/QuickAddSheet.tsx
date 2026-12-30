@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { TransactionTemplate, TransactionType } from '../types';
+import { CurrencyCode, TransactionTemplate, TransactionType } from '../types';
 import { useFinance } from '../context/FinanceContext';
 import { BottomSheet } from './UI';
 import { MSym } from './MSym';
 import { DynamicIcon, WalletIconChip } from '../utils/icons';
 import { formatMoney, formatNumber } from '../utils/format';
-import { generateClientRequestId } from '../utils/financeHelpers';
+import { generateClientRequestId, getAutoDebtMode } from '../utils/financeHelpers';
+import { AutoDebtLinkCard } from './AutoDebtLinkCard';
+import { convertToMmk, SUPPORTED_CURRENCIES } from '../utils/currency';
 import {
   QUICK_AMOUNTS,
   getDefaultCategoryForType,
@@ -50,6 +52,10 @@ export const QuickAddSheet: React.FC<{
   const [categoryId, setCategoryId] = useState('');
   const [note, setNote] = useState('');
   const [showNote, setShowNote] = useState(false);
+  const [selectedCurrency, setSelectedCurrency] = useState<CurrencyCode>('MMK');
+  const [autoLinkDebtEnabled, setAutoLinkDebtEnabled] = useState(true);
+  const [debtPerson, setDebtPerson] = useState('');
+  const [debtDueDate, setDebtDueDate] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [sessionCount, setSessionCount] = useState(0);
 
@@ -57,7 +63,7 @@ export const QuickAddSheet: React.FC<{
   const reqIdRef = useRef('');
 
   const tr = (my: string, en: string) => (lang === 'en' ? en : my);
-  const currency = lang === 'en' ? 'Ks' : 'ကျပ်';
+  const currency = selectedCurrency === 'MMK' ? (lang === 'en' ? 'Ks' : 'ကျပ်') : selectedCurrency;
 
   const applyDefaultsForType = (
     nextType: TransactionType,
@@ -108,6 +114,10 @@ export const QuickAddSheet: React.FC<{
     const presetNote = tpl?.note ?? initial?.note ?? '';
     setNote(presetNote);
     setShowNote(Boolean(presetNote));
+    setSelectedCurrency('MMK');
+    setAutoLinkDebtEnabled(true);
+    setDebtPerson('');
+    setDebtDueDate('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initial]);
 
@@ -132,6 +142,16 @@ export const QuickAddSheet: React.FC<{
     [data.categories, entryMemory, type]
   );
 
+  const selectedCategory = useMemo(
+    () => data.categories.find((c) => c.id === categoryId),
+    [data.categories, categoryId]
+  );
+
+  const debtAutoLinkKind = useMemo(
+    () => getAutoDebtMode(selectedCategory, type),
+    [selectedCategory, type]
+  );
+
   const recentNotes = useMemo(
     () => getRecentNotes(entryMemory, data.transactions, 8),
     [entryMemory, data.transactions]
@@ -147,6 +167,11 @@ export const QuickAddSheet: React.FC<{
     const n = Number(amountStr);
     return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
   }, [amountStr]);
+
+  const fxPreview = useMemo(
+    () => convertToMmk(amountVal, selectedCurrency, data.settings.fxRates),
+    [amountVal, selectedCurrency, data.settings.fxRates]
+  );
 
   const handleDigit = (d: string) => {
     setError(null);
@@ -232,23 +257,41 @@ export const QuickAddSheet: React.FC<{
 
     savingRef.current = true;
     const reqId = reqIdRef.current || generateClientRequestId('qtx');
-    saveTransaction({
-      type,
-      amount: amountVal,
-      walletId,
-      toWalletId: type === 'transfer' ? toWalletId : undefined,
-      categoryId: type !== 'transfer' ? categoryId : undefined,
-      date: yangonTodayDateStr(),
-      time: yangonCurrentTimeStr(),
-      note: note.trim(),
-      tagIds: [],
-      clientRequestId: reqId,
-    });
+    const converted = convertToMmk(amountVal, selectedCurrency, data.settings.fxRates);
+    saveTransaction(
+      {
+        type,
+        amount: converted.amountMmk,
+        currency: converted.currency !== 'MMK' ? converted.currency : undefined,
+        originalAmount: converted.currency !== 'MMK' ? converted.originalAmount : undefined,
+        fxRateToMmk: converted.currency !== 'MMK' ? converted.rateUsed : undefined,
+        walletId,
+        toWalletId: type === 'transfer' ? toWalletId : undefined,
+        categoryId: type !== 'transfer' ? categoryId : undefined,
+        date: yangonTodayDateStr(),
+        time: yangonCurrentTimeStr(),
+        note: note.trim(),
+        tagIds: [],
+        clientRequestId: reqId,
+      },
+      debtAutoLinkKind
+        ? {
+            autoLinkDebt: {
+              enabled: autoLinkDebtEnabled,
+              person: debtPerson.trim(),
+              dueDate: debtDueDate.trim(),
+            },
+          }
+        : undefined
+    );
 
     if (keepOpen) {
       // Keep type, wallet, and category retained for rapid series entry!
       setAmountStr('');
       setNote('');
+      setDebtPerson('');
+      setDebtDueDate('');
+      setAutoLinkDebtEnabled(true);
       setError(null);
       setSessionCount((c) => c + 1);
       reqIdRef.current = generateClientRequestId('qtx');
@@ -371,10 +414,29 @@ export const QuickAddSheet: React.FC<{
           })}
         </div>
 
-        {/* Amount Display + Quick Amount Chips */}
+        {/* Amount Display + Currency Toggle + Quick Amount Chips */}
         <div className="rounded-2xl bg-[#111E34] border border-slate-400/15 px-3.5 py-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] text-[#9BB0C9]">{tr('ပမာဏ', 'Amount')}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+            <span className="text-xs text-[#9BB0C9]">{tr('ပမာဏ', 'Amount')}</span>
+            <div className="flex items-center gap-1 flex-wrap">
+              {SUPPORTED_CURRENCIES.map((cur) => {
+                const active = selectedCurrency === cur;
+                return (
+                  <button
+                    key={cur}
+                    type="button"
+                    onClick={() => setSelectedCurrency(cur)}
+                    className={`min-h-[30px] px-2 rounded-lg text-xs font-semibold border transition-colors ${
+                      active
+                        ? 'bg-cyan-400 text-[#061220] border-cyan-400'
+                        : 'bg-[#16243D] text-[#CBD5E1] border-slate-400/15 hover:border-cyan-400/35'
+                    }`}
+                  >
+                    {cur}
+                  </button>
+                );
+              })}
+            </div>
             {amountStr && (
               <button
                 type="button"
@@ -405,53 +467,73 @@ export const QuickAddSheet: React.FC<{
               </button>
             ))}
           </div>
+          {selectedCurrency !== 'MMK' && amountVal > 0 && (
+            <div className="mt-1 text-xs text-cyan-300 tabular-nums">
+              ≈ {formatMoney(fxPreview.amountMmk, lang)} (1 {selectedCurrency} = {fxPreview.rateUsed} ကျပ်)
+            </div>
+          )}
         </div>
 
-        {/* Recent/Frequent Category Chips (for income/expense) */}
+        {/* Recent/Frequent Category Chips (wrapped so zero pills clip on the right edge) */}
         {type !== 'transfer' && (
-          <div>
-            <div className="text-[10.5px] text-[#9BB0C9] mb-1.5 px-0.5">
-              {tr('အမျိုးအစား (အသုံးများရာ အရင်ပြ)', 'Category (recent & frequent first)')}
-            </div>
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-              {rankedCategories.map((c) => {
-                const selected = categoryId === c.id;
-                return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => {
-                      setCategoryId(c.id);
-                      setError(null);
-                    }}
-                    className={`min-h-[36px] px-2.5 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition-colors ${
-                      selected
-                        ? 'bg-[var(--m3-secondary-container)] text-[var(--m3-on-secondary-container)] border-cyan-400/45 font-semibold'
-                        : 'bg-[#16243D] text-[#CBD5E1] border-slate-400/12'
-                    }`}
-                  >
-                    <span
-                      className="h-5 w-5 rounded-full flex items-center justify-center shrink-0"
-                      style={{ backgroundColor: `${c.color}28`, color: c.color }}
+          <div className="space-y-2.5">
+            <div>
+              <div className="text-xs text-[#9BB0C9] mb-1.5 px-0.5">
+                {tr('အမျိုးအစား (အသုံးများရာ အရင်ပြ)', 'Category (recent & frequent first)')}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pb-1 pr-1">
+                {rankedCategories.map((c) => {
+                  const selected = categoryId === c.id;
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => {
+                        setCategoryId(c.id);
+                        setError(null);
+                      }}
+                      className={`min-h-[44px] px-3 rounded-full text-xs font-medium flex items-center gap-1.5 whitespace-nowrap border transition-colors max-w-full ${
+                        selected
+                          ? 'bg-[var(--m3-secondary-container)] text-[var(--m3-on-secondary-container)] border-cyan-400/45 font-semibold'
+                          : 'bg-[#16243D] text-[#CBD5E1] border-slate-400/12'
+                      }`}
                     >
-                      <DynamicIcon name={c.icon} size={13} filled={selected} />
-                    </span>
-                    {c.name}
-                  </button>
-                );
-              })}
+                      <span
+                        className="h-5 w-5 rounded-full flex items-center justify-center shrink-0"
+                        style={{ backgroundColor: `${c.color}28`, color: c.color }}
+                      >
+                        <DynamicIcon name={c.icon} size={13} filled={selected} />
+                      </span>
+                      <span className="truncate">{c.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
+            {debtAutoLinkKind && (
+              <AutoDebtLinkCard
+                mode={debtAutoLinkKind}
+                lang={lang}
+                enabled={autoLinkDebtEnabled}
+                onToggle={setAutoLinkDebtEnabled}
+                person={debtPerson}
+                onPersonChange={setDebtPerson}
+                dueDate={debtDueDate}
+                onDueDateChange={setDebtDueDate}
+                idPrefix="qa"
+              />
+            )}
           </div>
         )}
 
         {/* Recent/Frequent Wallet Chips */}
         <div>
-          <div className="text-[10.5px] text-[#9BB0C9] mb-1.5 px-0.5">
+          <div className="text-xs text-[#9BB0C9] mb-1.5 px-0.5">
             {type === 'transfer'
               ? tr('လွှဲထုတ်မည့် ပိုက်ဆံအိတ်', 'From Wallet')
               : tr('ပိုက်ဆံအိတ်', 'Wallet')}
           </div>
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+          <div className="flex flex-wrap items-center gap-2 pb-1 pr-1">
             {rankedWallets.map((w) => {
               const selected = walletId === w.id;
               return (
@@ -466,7 +548,7 @@ export const QuickAddSheet: React.FC<{
                     }
                     setError(null);
                   }}
-                  className={`min-h-[36px] pl-1.5 pr-3 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition-colors ${
+                  className={`min-h-[40px] pl-1.5 pr-3 rounded-full text-xs font-medium flex items-center gap-1.5 whitespace-nowrap border transition-colors ${
                     selected
                       ? 'bg-[var(--m3-secondary-container)] text-[var(--m3-on-secondary-container)] border-cyan-400/45 font-semibold'
                       : 'bg-[#16243D] text-[#CBD5E1] border-slate-400/12'
@@ -483,10 +565,10 @@ export const QuickAddSheet: React.FC<{
         {/* To Wallet Chips (transfer only) */}
         {type === 'transfer' && (
           <div>
-            <div className="text-[10.5px] text-[#9BB0C9] mb-1.5 px-0.5">
+            <div className="text-xs text-[#9BB0C9] mb-1.5 px-0.5">
               {tr('လက်ခံမည့် ပိုက်ဆံအိတ်', 'To Wallet')}
             </div>
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+            <div className="flex flex-wrap items-center gap-2 pb-1 pr-1">
               {rankedToWallets.map((w) => {
                 const selected = toWalletId === w.id;
                 return (
@@ -497,7 +579,7 @@ export const QuickAddSheet: React.FC<{
                       setToWalletId(w.id);
                       setError(null);
                     }}
-                    className={`min-h-[36px] pl-1.5 pr-3 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition-colors ${
+                    className={`min-h-[40px] pl-1.5 pr-3 rounded-full text-xs font-medium flex items-center gap-1.5 whitespace-nowrap border transition-colors ${
                       selected
                         ? 'bg-[var(--m3-secondary-container)] text-[var(--m3-on-secondary-container)] border-cyan-400/45 font-semibold'
                         : 'bg-[#16243D] text-[#CBD5E1] border-slate-400/12'

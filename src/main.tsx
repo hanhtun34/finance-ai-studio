@@ -3,7 +3,7 @@ import App from './App.tsx';
 import './index.css';
 import { applyAppIconToDocument, getStoredAppIconId } from './utils/appIcons';
 
-const ACTIVE_CACHE = 'ngwe-sayin-finance-v31';
+const ACTIVE_CACHE = 'ngwe-sayin-finance-v34';
 
 applyAppIconToDocument(getStoredAppIconId());
 
@@ -142,7 +142,7 @@ syncViewport();
  const digits=(s:string)=>s.replace(/[\u1040-\u1049]/g,(c)=>String(c.charCodeAt(0)-0x1040));
  const toast=(msg:string)=>{const d=document.createElement('div');d.textContent=msg;d.style.cssText='position:fixed;top:16px;right:16px;z-index:9999;background:#164e63;color:#fff;padding:12px 16px;border-radius:12px;max-width:min(92vw,420px)';if(innerWidth<768){d.style.left='50%';d.style.right='auto';d.style.transform='translateX(-50%)'}document.body.appendChild(d);setTimeout(()=>d.remove(),4500)};
  const fixText=()=>{const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let n:Node|null;while((n=w.nextNode())){const p=n.parentElement?.tagName;if(p==='SCRIPT'||p==='STYLE'||p==='TEXTAREA'||p==='INPUT')continue;const t=n.textContent||'';const v=digits(t).replace(/-0(?=\s*(ကျပ်|Ks|\s|$))/g,'0').replace(/သော့ခပ်ခြင်း/g,'သော့ခတ်ခြင်း');if(v!==t)n.textContent=v}};
- const addOnce=(anchor:Element|null,key:string,html:string)=>{if(!anchor||document.querySelector('[data-fix="'+key+'"]'))return;const d=document.createElement('div');d.setAttribute('data-fix',key);d.innerHTML=html;d.style.cssText='font-size:12px;opacity:.9;padding:6px 4px;line-height:1.6';anchor.parentElement?.insertBefore(d,anchor.nextSibling)};
+ const addOnce=(anchor:Element|null,key:string,segments:Array<{text:string;color?:string}>)=>{if(!anchor||document.querySelector('[data-fix="'+key+'"]'))return;const d=document.createElement('div');d.setAttribute('data-fix',key);segments.forEach((seg)=>{const s=document.createElement('span');if(seg.color)s.style.color=seg.color;s.textContent=seg.text;d.appendChild(s)});d.style.cssText='font-size:12px;opacity:.9;padding:6px 4px;line-height:1.6';anchor.parentElement?.insertBefore(d,anchor.nextSibling)};
  const scan=()=>{try{fixText();const btns=[...document.querySelectorAll('button')];
   const demoLoaded=/(Demo data|နမူနာဒေတာ)\s*ရှိနေပါသည်/.test(document.body.innerText)||btns.some(b=>/(Demo data|နမူနာဒေတာ)\s*ဖျက်ရန်\s*\([1-9]/.test(b.textContent||''));
   btns.forEach(b=>{if(/(Demo data|နမူနာဒေတာ)\s*ထည့်ရန်|Load demo/.test(b.textContent||'')){(b as HTMLButtonElement).disabled=demoLoaded;(b as HTMLButtonElement).style.opacity=demoLoaded?'.45':'1'}});
@@ -150,10 +150,10 @@ syncViewport();
   document.querySelectorAll<HTMLElement>('[data-quick-action-bar]').forEach((bar)=>{bar.style.visibility='visible';});
   if(!novaOpen){document.body.classList.remove('nova-kb-lock');}
   const heads=[...document.querySelectorAll('h1,h2,h3,div,span')];
-  addOnce(heads.find(e=>e.textContent?.trim()==='ပိုက်ဆံအိတ်အလိုက် ခွဲဝေမှု')||null,'wallet-legend','<span style="color:#34d399">■</span> အပေါင်း &nbsp;<span style="color:#fb7185">■</span> အနုတ် (0 အောက်)');
-  addOnce(heads.find(e=>e.textContent?.trim()==='အမျိုးအစားအလိုက် အသုံးစရိတ်')||null,'donut-legend','အမျိုးအစားအလိုက် အရောင်ခွဲ · အလယ်တွင် စုစုပေါင်း အသုံးစရိတ်');
-  addOnce(heads.find(e=>e.textContent?.trim()==='နေ့စဉ် ငွေစီးဆင်းမှု လမ်းကြောင်း')||null,'daily-legend','<span style="color:#34d399">■</span> ဝင်ငွေ &nbsp;<span style="color:#fb7185">■</span> ထွက်ငွေ · ရက်စဉ်အဆက်မပြတ် (မရှိသောရက် = 0)');
-  addOnce(heads.find(e=>/ပြက္ခဒိန်/.test(e.textContent||'')&&e.tagName.startsWith('H'))||null,'cal-legend','သန်း = 1,000,000 ကျပ် · သိန်း = 100,000 ကျပ်');
+  addOnce(heads.find(e=>e.textContent?.trim()==='ပိုက်ဆံအိတ်အလိုက် ခွဲဝေမှု')||null,'wallet-legend',[{text:'■',color:'#34d399'},{text:' အပေါင်း  '},{text:'■',color:'#fb7185'},{text:' အနုတ် (0 အောက်)'}]);
+  addOnce(heads.find(e=>e.textContent?.trim()==='အမျိုးအစားအလိုက် အသုံးစရိတ်')||null,'donut-legend',[{text:'အမျိုးအစားအလိုက် အရောင်ခွဲ · အလယ်တွင် စုစုပေါင်း အသုံးစရိတ်'}]);
+  addOnce(heads.find(e=>e.textContent?.trim()==='နေ့စဉ် ငွေစီးဆင်းမှု လမ်းကြောင်း')||null,'daily-legend',[{text:'■',color:'#34d399'},{text:' ဝင်ငွေ  '},{text:'■',color:'#fb7185'},{text:' ထွက်ငွေ · ရက်စဉ်အဆက်မပြတ် (မရှိသောရက် = 0)'}]);
+  addOnce(heads.find(e=>/ပြက္ခဒိန်/.test(e.textContent||'')&&e.tagName.startsWith('H'))||null,'cal-legend',[{text:'သန်း = 1,000,000 ကျပ် · သိန်း = 100,000 ကျပ်'}]);
   const pw=document.querySelector('input[type=password]') as HTMLInputElement|null;
   if(pw&&!document.querySelector('[data-fix=forgot]')){const b=document.createElement('button');b.type='button';b.setAttribute('data-fix','forgot');b.textContent='စကားဝှက် မေ့သွားပါသလား? / Forgot Password';b.style.cssText='display:block;margin:8px 0;color:#22d3ee;font-size:13px';b.onclick=async()=>{const email=(document.querySelector('input[type=email]') as HTMLInputElement|null)?.value?.trim();if(!email){toast('အီးမေးလ် အရင်ထည့်ပါ / Enter your email first');return}let key='';for(let i=0;i<localStorage.length;i++){const v=localStorage.getItem(localStorage.key(i)||'')||'';const m=v.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);if(m){key=m[0];break}}try{const r=await fetch('https://byhocfzwlbhzmkusnflx.supabase.co/auth/v1/recover',{method:'POST',headers:{'Content-Type':'application/json',apikey:key,Authorization:'Bearer '+key},body:JSON.stringify({email})});toast(r.ok?'စကားဝှက် ပြန်သတ်မှတ်ရန် အီးမေးလ် ပို့ပြီးပါပြီ':'မပို့နိုင်ပါ — အီးမေးလ် စစ်ဆေးပါ')}catch{toast('မပို့နိုင်ပါ — အင်တာနက် စစ်ဆေးပါ')}};pw.parentElement?.appendChild(b);const g=document.createElement('div');g.textContent='Google sign-in: Supabase provider မဖွင့်ရသေးသောကြောင့် မရသေးပါ။';g.style.cssText='font-size:12px;opacity:.75';pw.parentElement?.appendChild(g)}
  }catch{}};

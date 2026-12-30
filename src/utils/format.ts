@@ -45,6 +45,115 @@ export function formatCompactKs(amount: number): string {
   return `${sign}${abs}`;
 }
 
+export type UniformKsUnit = 'million' | 'lakh' | 'thousand' | 'ks';
+
+export interface UniformKsAxis {
+  unit: UniformKsUnit;
+  divisor: number;
+  suffixMy: string;
+  suffixEn: string;
+  domain: [number, number];
+  ticks: number[];
+  formatTick: (value: number, lang?: 'my' | 'en') => string;
+}
+
+function niceStep(rawStep: number): number {
+  if (!Number.isFinite(rawStep) || rawStep <= 0) return 1;
+  const pow = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const frac = rawStep / pow;
+  if (frac <= 1) return 1 * pow;
+  if (frac <= 2) return 2 * pow;
+  if (frac <= 2.5) return 2.5 * pow;
+  if (frac <= 5) return 5 * pow;
+  return 10 * pow;
+}
+
+/**
+ * Generates strictly ascending, evenly-spaced axis ticks that ALWAYS share
+ * a single uniform unit (e.g., all သန်း OR all သိန်း) so mixed labels like
+ * `-1.0သန်း` and `9.5သိန်း` never appear on the same axis.
+ */
+export function computeUniformKsAxis(values: number[], targetTicks = 5): UniformKsAxis {
+  const finite = values.filter((v) => Number.isFinite(v)).map((v) => Math.round(v));
+  const rawMin = Math.min(0, ...finite);
+  const rawMax = Math.max(0, ...finite);
+  const maxAbs = Math.max(Math.abs(rawMin), Math.abs(rawMax));
+
+  let unit: UniformKsUnit = 'ks';
+  let divisor = 1;
+  let suffixMy = '';
+  let suffixEn = '';
+
+  if (maxAbs >= 1_000_000) {
+    unit = 'million';
+    divisor = 1_000_000;
+    suffixMy = 'သန်း';
+    suffixEn = 'M';
+  } else if (maxAbs >= 100_000) {
+    unit = 'lakh';
+    divisor = 100_000;
+    suffixMy = 'သိန်း';
+    suffixEn = 'L';
+  } else if (maxAbs >= 1_000) {
+    unit = 'thousand';
+    divisor = 1_000;
+    suffixMy = 'k';
+    suffixEn = 'k';
+  }
+
+  const effectiveMax = maxAbs === 0 ? 1000 : maxAbs;
+  const minScaled = rawMin === 0 ? 0 : rawMin / divisor;
+  const maxScaled = rawMax === 0 ? (rawMin === 0 ? effectiveMax / divisor : 0) : rawMax / divisor;
+  const spanScaled = Math.max(0.001, maxScaled - minScaled);
+  const stepCount = Math.max(2, targetTicks - 1);
+  const stepScaled = niceStep(spanScaled / stepCount);
+
+  const loTickScaled = minScaled < 0 ? Math.floor(minScaled / stepScaled) * stepScaled : 0;
+  const hiTickScaled = maxScaled > 0 ? Math.ceil(maxScaled / stepScaled) * stepScaled : 0;
+
+  const ticks: number[] = [];
+  const safeLo = loTickScaled;
+  const safeHi = hiTickScaled === safeLo ? safeLo + stepScaled : hiTickScaled;
+  for (let i = 0; i <= 20; i++) {
+    const scaledVal = safeLo + i * stepScaled;
+    if (scaledVal > safeHi + stepScaled * 0.001) break;
+    const rawTick = Math.round(scaledVal * divisor);
+    if (ticks.length === 0 || rawTick > ticks[ticks.length - 1]) {
+      ticks.push(Object.is(rawTick, -0) ? 0 : rawTick);
+    }
+  }
+
+  // Ensure 0 is included if domain spans across zero
+  if (safeLo < 0 && safeHi > 0 && !ticks.includes(0)) {
+    ticks.push(0);
+    ticks.sort((a, b) => a - b);
+  }
+
+  const domainMin = ticks[0];
+  const domainMax = ticks[ticks.length - 1];
+
+  const decimals = stepScaled < 1 ? 1 : Number.isInteger(stepScaled) ? 0 : 1;
+  const formatTick = (value: number, lang: 'my' | 'en' = 'my'): string => {
+    const num = Number(value);
+    if (!Number.isFinite(num) || Math.round(num) === 0) return '0';
+    const scaled = num / divisor;
+    const fixed = scaled.toFixed(decimals);
+    const cleaned = fixed.endsWith('.0') && stepScaled >= 1 ? fixed.slice(0, -2) : fixed;
+    const suffix = lang === 'en' ? suffixEn : suffixMy;
+    return `${cleaned}${suffix}`;
+  };
+
+  return {
+    unit,
+    divisor,
+    suffixMy,
+    suffixEn,
+    domain: [domainMin, domainMax],
+    ticks,
+    formatTick,
+  };
+}
+
 export const MYANMAR_MONTHS = [
   'ဇန်နဝါရီ',
   'ဖေဖော်ဝါရီ',

@@ -6,6 +6,7 @@ import { MSym } from './MSym';
 import { AvatarDisplay } from './AvatarDisplay';
 import { IconPickerSheet } from './IconPickerSheet';
 import { PALETTE_COLORS } from '../utils/icons';
+import { readSavedAvatarFromStorage, SavedAvatarPreference, saveAvatarToStorage } from '../utils/avatarStorage';
 
 interface ProfileSheetProps {
   open: boolean;
@@ -83,28 +84,56 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
   const lang: AppLanguage = data.settings.language || 'my';
 
   const [name, setName] = useState('');
-  const [avatarType, setAvatarType] = useState<AvatarType>('animated');
-  const [avatarIcon, setAvatarIcon] = useState('wallet');
-  const [avatarAnimatedId, setAvatarAnimatedId] = useState<AnimatedAvatarId>('coin');
-  const [avatarPhotoDataUrl, setAvatarPhotoDataUrl] = useState<string>('');
-  const [avatarColor, setAvatarColor] = useState('#22D3EE');
+  const [avatarType, setAvatarType] = useState<AvatarType>(() => {
+    const saved = readSavedAvatarFromStorage();
+    return saved?.avatarType || data.settings.avatarType || 'animated';
+  });
+  const [avatarIcon, setAvatarIcon] = useState(() => {
+    const saved = readSavedAvatarFromStorage();
+    return saved?.avatarIcon || data.settings.avatarIcon || 'wallet';
+  });
+  const [avatarAnimatedId, setAvatarAnimatedId] = useState<AnimatedAvatarId>(() => {
+    const saved = readSavedAvatarFromStorage();
+    return saved?.avatarAnimatedId || data.settings.avatarAnimatedId || 'coin';
+  });
+  const [avatarPhotoDataUrl, setAvatarPhotoDataUrl] = useState<string>(() => {
+    const saved = readSavedAvatarFromStorage();
+    return saved?.avatarPhotoDataUrl || data.settings.avatarPhotoDataUrl || '';
+  });
+  const [avatarColor, setAvatarColor] = useState(() => {
+    const saved = readSavedAvatarFromStorage();
+    return saved?.avatarColor || data.settings.avatarColor || '#22D3EE';
+  });
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const wasOpenRef = useRef(false);
 
+  // Initialize local preview ONLY when sheet transitions from closed -> open
+  // so background cloud sync updates never wipe the user's active selection.
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
+      const saved = readSavedAvatarFromStorage();
       setName(data.settings.profileName || data.settings.syncAccountName || '');
-      setAvatarType(data.settings.avatarType || 'animated');
-      setAvatarIcon(data.settings.avatarIcon || 'wallet');
-      setAvatarAnimatedId(data.settings.avatarAnimatedId || 'coin');
-      setAvatarPhotoDataUrl(data.settings.avatarPhotoDataUrl || '');
-      setAvatarColor(data.settings.avatarColor || '#22D3EE');
+      setAvatarType(saved?.avatarType || data.settings.avatarType || 'animated');
+      setAvatarIcon(saved?.avatarIcon || data.settings.avatarIcon || 'wallet');
+      setAvatarAnimatedId(saved?.avatarAnimatedId || data.settings.avatarAnimatedId || 'coin');
+      setAvatarPhotoDataUrl(saved?.avatarPhotoDataUrl || data.settings.avatarPhotoDataUrl || '');
+      setAvatarColor(saved?.avatarColor || data.settings.avatarColor || '#22D3EE');
     }
+    wasOpenRef.current = open;
   }, [open, data.settings]);
 
   if (!open) return null;
+
+  const persistAvatarPatch = (patch: Partial<SavedAvatarPreference>) => {
+    const saved = saveAvatarToStorage(patch);
+    updateSettings({
+      ...patch,
+      avatarUpdatedAt: saved.avatarUpdatedAt,
+    });
+  };
 
   const handlePhotoPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -119,6 +148,7 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
       const compressed = await cropAndCompressImage(file);
       setAvatarPhotoDataUrl(compressed);
       setAvatarType('photo');
+      persistAvatarPatch({ avatarType: 'photo', avatarPhotoDataUrl: compressed });
     } catch {
       showSnackbar(lang === 'en' ? 'Could not process image.' : 'ပုံကို ပြင်ဆင်၍ မရပါ။', 'error');
     } finally {
@@ -127,13 +157,22 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
   };
 
   const handleSave = () => {
-    updateSettings({
-      profileName: name.trim(),
-      avatarType: avatarType === 'photo' && !avatarPhotoDataUrl ? 'animated' : avatarType,
+    const finalType: AvatarType = avatarType === 'photo' && !avatarPhotoDataUrl ? 'animated' : avatarType;
+    const saved = saveAvatarToStorage({
+      avatarType: finalType,
       avatarIcon,
       avatarAnimatedId,
       avatarPhotoDataUrl: avatarPhotoDataUrl || undefined,
       avatarColor,
+    });
+    updateSettings({
+      profileName: name.trim(),
+      avatarType: finalType,
+      avatarIcon,
+      avatarAnimatedId,
+      avatarPhotoDataUrl: avatarPhotoDataUrl || undefined,
+      avatarColor,
+      avatarUpdatedAt: saved.avatarUpdatedAt,
     });
     showSnackbar(lang === 'en' ? 'Profile saved' : 'ကိုယ်ရေးအချက်အလက် သိမ်းဆည်းပြီးပါပြီ', 'success');
     onClose();
@@ -144,19 +183,29 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
   return (
     <>
       <div
-        className="fixed inset-0 z-[90] bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+        className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in"
+        style={{
+          backgroundColor: 'var(--bg-overlay, rgba(3, 7, 16, 0.72))',
+          backdropFilter: 'blur(6px)',
+          WebkitBackdropFilter: 'blur(6px)',
+        }}
         onClick={onClose}
       >
         <div
-          className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-[#0F1A2E] border border-slate-700/60 shadow-2xl max-h-[90dvh] flex flex-col overflow-hidden animate-sheet-up pb-safe"
+          data-modal-surface="true"
+          style={{
+            backgroundColor: 'var(--bg-dialog, #101C32)',
+            borderColor: 'var(--modal-border, rgba(34, 211, 238, 0.22))',
+          }}
+          className="w-full max-w-md rounded-t-2xl sm:rounded-2xl bg-[#101C32] border border-[rgba(34,211,238,0.22)] shadow-2xl max-h-[90dvh] flex flex-col overflow-hidden animate-sheet-up pb-safe"
           onClick={(e) => e.stopPropagation()}
         >
-          <div className="px-5 pt-4 pb-3 border-b border-slate-700/50 flex items-center justify-between">
-            <h3 className="text-base font-bold text-slate-100">{getText(lang, 'profileTitle')}</h3>
+          <div className="px-5 pt-4 pb-3 border-b border-[rgba(148,163,184,0.16)] flex items-center justify-between">
+            <h3 className="text-base font-bold text-slate-100 leading-relaxed">{getText(lang, 'profileTitle')}</h3>
             <button
               type="button"
               onClick={onClose}
-              className="w-8 h-8 rounded-xl bg-slate-800/80 text-slate-300 flex items-center justify-center hover:bg-slate-700"
+              className="m3-state-layer min-w-[44px] min-h-[44px] rounded-full bg-[#15233E] text-slate-300 flex items-center justify-center hover:bg-slate-700"
               aria-label={getText(lang, 'cancel')}
             >
               <MSym name="close" size={18} />
@@ -214,7 +263,16 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
                     <button
                       key={tab.id}
                       type="button"
-                      onClick={() => setAvatarType(tab.id)}
+                      onClick={() => {
+                        setAvatarType(tab.id);
+                        if (tab.id === 'animated') {
+                          persistAvatarPatch({ avatarType: 'animated', avatarAnimatedId });
+                        } else if (tab.id === 'icon') {
+                          persistAvatarPatch({ avatarType: 'icon', avatarIcon });
+                        } else if (tab.id === 'photo' && avatarPhotoDataUrl) {
+                          persistAvatarPatch({ avatarType: 'photo', avatarPhotoDataUrl });
+                        }
+                      }}
                       className={`py-2 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
                         active
                           ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/40'
@@ -239,6 +297,11 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
                     setAvatarType('icon');
                     setAvatarIcon('account_balance_wallet');
                     setAvatarColor('#22D3EE');
+                    persistAvatarPatch({
+                      avatarType: 'icon',
+                      avatarIcon: 'account_balance_wallet',
+                      avatarColor: '#22D3EE',
+                    });
                   }}
                   className="w-full px-3.5 py-2.5 rounded-2xl bg-[#16243D]/60 border border-slate-700/50 hover:border-slate-500 flex items-center justify-between gap-3 text-left transition-colors"
                 >
@@ -280,7 +343,11 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
                         <button
                           key={opt.id}
                           type="button"
-                          onClick={() => setAvatarAnimatedId(opt.id)}
+                          onClick={() => {
+                            setAvatarType('animated');
+                            setAvatarAnimatedId(opt.id);
+                            persistAvatarPatch({ avatarType: 'animated', avatarAnimatedId: opt.id });
+                          }}
                           className={`relative p-2 rounded-2xl border flex flex-col items-center gap-1.5 min-w-0 transition-colors ${
                             active
                               ? 'bg-[var(--m3-secondary-container)]/35 border-cyan-400/75 text-cyan-100'
@@ -326,7 +393,11 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
                         <button
                           key={opt.id}
                           type="button"
-                          onClick={() => setAvatarAnimatedId(opt.id)}
+                          onClick={() => {
+                            setAvatarType('animated');
+                            setAvatarAnimatedId(opt.id);
+                            persistAvatarPatch({ avatarType: 'animated', avatarAnimatedId: opt.id });
+                          }}
                           className={`relative p-2 rounded-2xl border flex flex-col items-center gap-1.5 min-w-0 transition-colors ${
                             active
                               ? 'bg-[var(--m3-secondary-container)]/35 border-cyan-400/75 text-cyan-100'
@@ -372,7 +443,11 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
                         <button
                           key={opt.id}
                           type="button"
-                          onClick={() => setAvatarAnimatedId(opt.id)}
+                          onClick={() => {
+                            setAvatarType('animated');
+                            setAvatarAnimatedId(opt.id);
+                            persistAvatarPatch({ avatarType: 'animated', avatarAnimatedId: opt.id });
+                          }}
                           className={`relative p-2.5 rounded-2xl border flex flex-col items-center gap-1.5 min-w-0 transition-colors ${
                             active
                               ? 'bg-[var(--m3-secondary-container)]/35 border-cyan-400/75 text-cyan-100'
@@ -455,6 +530,11 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
                       onClick={() => {
                         setAvatarPhotoDataUrl('');
                         setAvatarType('animated');
+                        persistAvatarPatch({
+                          avatarType: 'animated',
+                          avatarAnimatedId,
+                          avatarPhotoDataUrl: undefined,
+                        });
                       }}
                       className="px-4 py-3 rounded-2xl bg-rose-500/15 border border-rose-500/35 text-rose-300 text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-rose-500/25"
                     >
@@ -487,7 +567,10 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
                       <button
                         key={hex}
                         type="button"
-                        onClick={() => setAvatarColor(hex)}
+                        onClick={() => {
+                          setAvatarColor(hex);
+                          persistAvatarPatch({ avatarColor: hex });
+                        }}
                         className={`w-8 h-8 rounded-xl border-2 transition-transform ${
                           active ? 'border-white scale-110' : 'border-transparent'
                         }`}
@@ -526,7 +609,11 @@ export const ProfileSheet: React.FC<ProfileSheetProps> = ({ open, onClose }) => 
         color={avatarColor}
         title={getText(lang, 'iconPickerTitle')}
         lang={lang}
-        onSelect={(sym) => setAvatarIcon(sym)}
+        onSelect={(sym) => {
+          setAvatarIcon(sym);
+          setAvatarType('icon');
+          persistAvatarPatch({ avatarType: 'icon', avatarIcon: sym });
+        }}
         onClose={() => setIconPickerOpen(false)}
       />
     </>

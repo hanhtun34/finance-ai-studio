@@ -11,6 +11,24 @@ import { getThemeName, normalizeThemeId } from '../utils/themes';
 import { getAppIconMeta, normalizeAppIconId } from '../utils/appIcons';
 import { MSym } from './MSym';
 import { getText } from '../i18n/translations';
+import { GeminiRotateError } from '../utils/apiKeys';
+import { AiMemoryCard } from './AiMemoryCard';
+import { FxRatesCard } from './FxRatesCard';
+import { HiddenNotesSettingsSheet } from './HiddenNotesSettingsSheet';
+import { getHiddenNotesSettingsRowMeta } from '../utils/hiddenNotesStealth';
+import { getSyncErrorReasonTitle } from '../utils/syncQueueHelpers';
+import {
+  BALANCED_MODEL,
+  BASELINE_MODELS,
+  FAST_MODEL,
+  getTierLabel,
+  readAiModelPref,
+  readAiModelsCache,
+  saveAiModelPref,
+  saveAiModelsCache,
+  type AiModelMode,
+  type CachedGeminiModel,
+} from '../utils/aiModels';
 
 const MenuRow: React.FC<{
   icon: string;
@@ -65,9 +83,12 @@ export const SettingsView: React.FC<{
     logoutSyncAccount,
     syncNow,
     pullCloudBackup,
+    cleanStalePendingQueue,
     demoItemCount,
     loadDemoData,
     deleteDemoData,
+    runWithGeminiKeyRotation,
+    isOnline,
   } = useFinance();
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -76,10 +97,78 @@ export const SettingsView: React.FC<{
   const [langSheetOpen, setLangSheetOpen] = useState(false);
   const [themeSheetOpen, setThemeSheetOpen] = useState(false);
   const [iconSheetOpen, setIconSheetOpen] = useState(false);
+  const [aiModelSheetOpen, setAiModelSheetOpen] = useState(false);
   const [salarySheet, setSalarySheet] = useState(false);
   const [iosGuideOpen, setIosGuideOpen] = useState(false);
   const [confirmDemoDeleteOpen, setConfirmDemoDeleteOpen] = useState(false);
+  const [confirmCleanPendingOpen, setConfirmCleanPendingOpen] = useState(false);
+  const [hiddenNotesSheetOpen, setHiddenNotesSheetOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+
+  // Auto AI Model Router state (persisted synchronously in localStorage)
+  const [aiModelPref, setAiModelPref] = useState(() => readAiModelPref());
+  const [cachedModelsInfo, setCachedModelsInfo] = useState(() => readAiModelsCache());
+  const [modelsRefreshing, setModelsRefreshing] = useState(false);
+  const [modelsFeedback, setModelsFeedback] = useState<string | null>(null);
+
+  const availableAiModels: CachedGeminiModel[] = cachedModelsInfo?.models.length
+    ? cachedModelsInfo.models
+    : BASELINE_MODELS;
+
+  const updateAiPref = (next: { mode: AiModelMode; manualModel: string }) => {
+    const saved = saveAiModelPref(next);
+    setAiModelPref(saved);
+    updateSettings({
+      aiModelMode: saved.mode,
+      aiModelOverride: saved.mode === 'manual' ? saved.manualModel : undefined,
+    });
+  };
+
+  const handleRefreshAiModels = async () => {
+    if (modelsRefreshing) return;
+    if (!isOnline) {
+      setModelsFeedback(lang === 'en' ? 'Offline — using cached models.' : 'အော့ဖ်လိုင်း ဖြစ်နေသောကြောင့် သိမ်းထားသော Model စာရင်းကို အသုံးပြုနေပါသည်။');
+      return;
+    }
+    setModelsRefreshing(true);
+    setModelsFeedback(null);
+    try {
+      const { result } = await runWithGeminiKeyRotation(async (customApiKey) => {
+        const res = await fetch('/api/gemini/models', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ customApiKey, forceRefresh: true }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const err = new Error(json.error || 'Could not refresh models.') as GeminiRotateError;
+          err.status = res.status;
+          err.code = json.code;
+          throw err;
+        }
+        return json as { models?: CachedGeminiModel[]; fetchedAt?: string; liveChecked?: boolean };
+      });
+      if (Array.isArray(result.models) && result.models.length > 0) {
+        const saved = saveAiModelsCache(result.models, result.fetchedAt);
+        setCachedModelsInfo(saved);
+        setModelsFeedback(
+          lang === 'en'
+            ? `${saved.models.length} active model(s) cached.`
+            : `အသုံးပြုနိုင်သော Model ${saved.models.length} ခုကို အပ်ဒိတ်လုပ်ပြီးပါပြီ။`
+        );
+      }
+    } catch (err) {
+      setModelsFeedback(
+        err instanceof Error
+          ? err.message
+          : lang === 'en'
+          ? 'Failed to refresh models.'
+          : 'Model စာရင်း ပြန်ယူ၍ မရပါ။'
+      );
+    } finally {
+      setModelsRefreshing(false);
+    }
+  };
 
   // PIN sheet state
   const [pinSheet, setPinSheet] = useState<null | 'setup' | 'change' | 'disable'>(null);
@@ -162,28 +251,7 @@ export const SettingsView: React.FC<{
       ? 'bg-rose-500/15 text-rose-200 border-rose-400/35'
       : 'bg-slate-400/12 text-[#CBD5E1] border-slate-400/20';
 
-  const syncErrorReasonLabel = (() => {
-    switch (syncDiagnostics.lastErrorReason) {
-      case 'network':
-        return getText(lang, 'syncErrNetwork');
-      case 'auth':
-        return getText(lang, 'syncErrAuth');
-      case 'not_found':
-        return getText(lang, 'syncErrNotFound');
-      case 'format':
-        return getText(lang, 'syncErrFormat');
-      case 'conflict':
-        return getText(lang, 'syncErrConflict');
-      case 'oversight':
-        return getText(lang, 'syncErrOversight');
-      case 'config':
-        return getText(lang, 'syncConfigMissing');
-      case 'unknown':
-        return getText(lang, 'syncErrUnknown');
-      default:
-        return null;
-    }
-  })();
+  const syncErrorReasonLabel = getSyncErrorReasonTitle(syncDiagnostics.lastErrorReason, lang);
 
   const pendingConflictCount = (pendingSyncConflict ? 1 : 0) + syncConflicts.length;
 
@@ -200,6 +268,7 @@ export const SettingsView: React.FC<{
 
   const profileName = data.settings.profileName?.trim() || data.settings.syncAccountName?.trim() || getText(lang, 'appSubtitle');
   const pinStatusText = data.settings.pinEnabled ? (lang === 'en' ? 'On' : 'ဖွင့်ထား') : (lang === 'en' ? 'Off' : 'ပိတ်ထား');
+  const hiddenNotesMeta = getHiddenNotesSettingsRowMeta(data.settings, lang);
 
   const currentThemeId = normalizeThemeId(data.settings.themeId);
   const currentThemeName = getThemeName(currentThemeId, lang);
@@ -208,13 +277,17 @@ export const SettingsView: React.FC<{
   const currentAppIconMeta = getAppIconMeta(currentAppIconId);
   const currentAppIconName = lang === 'en' ? currentAppIconMeta.en : currentAppIconMeta.my;
 
+  const aiModelBadge =
+    aiModelPref.mode === 'manual' ? aiModelPref.manualModel : lang === 'en' ? 'Auto' : 'Auto (အလိုအလျောက်)';
+
   const showProfile = matches(getText(lang, 'profileTitle'), profileName, 'profile avatar name ကိုယ်ရေး အမည်');
   const showOversight = matches(getText(lang, 'securityOversight'), 'security oversight nova ai', oversightBadge);
+  const showAiModel = matches('AI Model', 'Auto', 'gemini', 'refresh models', aiModelBadge, 'nova receipt မော်ဒယ် အလိုအလျောက်');
   const showLang = matches(getText(lang, 'language'), 'language myanmar english ဘာသာစကား');
   const showTheme = matches(getText(lang, 'theme'), currentThemeName, 'theme color dark light mode palette အရောင် အပြင်အဆင်');
   const showAppIcon = matches('App icon', 'အက်ပ် အိုင်ကွန်', currentAppIconName, 'app icon home screen logo shortcut badge အိုင်ကွန် ပုံ');
   const showPwa = matches(getText(lang, 'pwaInstall'), 'pwa install app offline');
-  const showAppGroup = showOversight || showLang || showTheme || showAppIcon || showPwa;
+  const showAppGroup = showOversight || showAiModel || showLang || showTheme || showAppIcon || showPwa;
 
   const financeRows: Array<{
     key: string;
@@ -244,11 +317,16 @@ export const SettingsView: React.FC<{
     { key: 'receipt', icon: 'document_scanner', title: getText(lang, 'receiptScan'), rightText: '', kw: 'receipt scan ocr ပြေစာ', onClick: onOpenReceiptScan },
   ].filter((r) => matches(r.title, r.subtitle || '', r.kw));
 
-  const showSyncGroup = matches(getText(lang, 'groupSync'), 'sync supabase cloud backup login account finance_web_v1', authSession?.user.email || '');
+  const showSyncGroup = matches(
+    getText(lang, 'groupSync'),
+    'sync supabase cloud backup login account finance_web_v1 ai memory nova tone notification rules မှတ်ဉာဏ် အကြံပေး',
+    authSession?.user.email || ''
+  );
+  const showFxGroup = matches('multi-currency fx rates exchange jpy thb usd mmk', 'ငွေကြေး ငွေလဲနှုန်း ယန်း ဘတ် ဒေါ်လာ ကျပ်');
   const showSecurityGroup = matches(getText(lang, 'groupSecurity'), getText(lang, 'pinEnable'), getText(lang, 'pinChange'), 'pin lock security သော့');
   const showPeriodGroup = matches(getText(lang, 'groupPeriod'), getText(lang, 'salaryPeriodToggle'), getText(lang, 'salaryDayPick'), 'salary period month လစာ');
   const showDataGroup = matches(getText(lang, 'groupData'), getText(lang, 'importExport'), getText(lang, 'history'), getText(lang, 'deleteDemoData'), getText(lang, 'loadDemoData'), 'csv json export import demo undo');
-  const hasAnyMatch = showProfile || showAppGroup || financeRows.length > 0 || showSyncGroup || showSecurityGroup || showPeriodGroup || showDataGroup;
+  const hasAnyMatch = showProfile || showAppGroup || financeRows.length > 0 || showFxGroup || showSyncGroup || showSecurityGroup || showPeriodGroup || showDataGroup;
 
   return (
     <div className="space-y-5">
@@ -321,6 +399,26 @@ export const SettingsView: React.FC<{
               subtitle={getText(lang, 'securityOversightSub')}
               rightText={oversightBadge}
               onClick={() => onOpenSection('oversight')}
+            />
+          )}
+          {showAiModel && (
+            <MenuRow
+              icon="auto_awesome"
+              title={lang === 'en' ? 'AI Model Routing' : 'AI Model ရွေးချယ်မှု'}
+              subtitle={
+                aiModelPref.mode === 'manual'
+                  ? lang === 'en'
+                    ? 'Manual override with automatic fallback'
+                    : 'Manual ရွေးချယ်ထား (မရလျှင် အလိုအလျောက် ပြောင်း)'
+                  : lang === 'en'
+                  ? 'Fast for scans, balanced for chat, deep for reports'
+                  : 'ပြေစာစကန်မြန်ဆန် · Chat မျှတ · သုံးသပ်ချက် အသေးစိတ်'
+              }
+              rightText={aiModelBadge}
+              onClick={() => {
+                setModelsFeedback(null);
+                setAiModelSheetOpen(true);
+              }}
             />
           )}
           {showLang && (
@@ -409,6 +507,16 @@ export const SettingsView: React.FC<{
       </section>
       )}
 
+      {/* 2b. Multi-Currency FX Rates */}
+      {showFxGroup && (
+      <section>
+        <h2 className="text-xs font-semibold text-[#9BB0C9] px-2 mb-2">
+          {lang === 'en' ? 'Multi-Currency' : 'ငွေကြေးစနစ် (Multi-Currency)'}
+        </h2>
+        <FxRatesCard />
+      </section>
+      )}
+
       {/* 3. Account & Sync — Supabase (finance_web_v1) */}
       {showSyncGroup && (
       <section>
@@ -488,6 +596,31 @@ export const SettingsView: React.FC<{
               </div>
             </div>
           )}
+
+          {/* Guest / local-only sync status */}
+          {!syncDiagnostics.configMissing && !authSession && (
+            <div className="rounded-2xl bg-slate-500/12 border border-slate-400/25 p-3 flex items-start gap-2 text-xs leading-[1.55] text-slate-200">
+              <MSym name="cloud_off" size={16} className="text-cyan-300 shrink-0 mt-0.5" />
+              <div className="min-w-0 break-words">
+                {lang === 'en'
+                  ? 'Signed out — changes are queued on this device only. Cloud writes are blocked until you sign in.'
+                  : 'အကောင့်မဝင်ထားသေးပါ — ပြောင်းလဲမှုများကို ဤစက်ထဲတွင်သာ သိမ်းဆည်းထားပြီး အကောင့်ဝင်ပြီးမှသာ Supabase သို့ Sync လုပ်ပါမည်။'}
+              </div>
+            </div>
+          )}
+
+          {/* Inline Burmese RLS security reminder (guidance only; does not modify Supabase) */}
+          <div
+            data-testid="supabase-rls-reminder"
+            className="rounded-2xl bg-amber-500/10 border border-amber-400/25 p-3 flex items-start gap-2 text-xs leading-[1.55] text-amber-100"
+          >
+            <MSym name="shield" size={16} className="text-amber-300 shrink-0 mt-0.5" />
+            <div className="min-w-0 break-words">
+              {lang === 'en'
+                ? 'Security reminder: Enable Row Level Security (RLS) on ai_studio_sync in Supabase Dashboard with a per-user policy (auth.uid() = user_id).'
+                : 'လုံခြုံရေး အကြံပြုချက် — Supabase Dashboard → Table Editor → ai_studio_sync တွင် Row Level Security (RLS) ဖွင့်ပြီး အသုံးပြုသူတစ်ဦးချင်းသာ ဖတ်/ရေးနိုင်သည့် per-user policy (auth.uid() = user_id) သတ်မှတ်ထားရန် အကြံပြုပါသည်။'}
+            </div>
+          </div>
 
           {/* Online devices presence strip */}
           {authSession && syncDiagnostics.onlineDevices && syncDiagnostics.onlineDevices.length > 0 && (
@@ -684,6 +817,17 @@ export const SettingsView: React.FC<{
               >
                 <MSym name="logout" size={16} /> {getText(lang, 'syncLogout')}
               </button>
+              {data.syncQueue.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmCleanPendingOpen(true)}
+                  disabled={syncStatus === 'syncing'}
+                  className="min-h-[42px] px-3.5 rounded-xl bg-[#16243D] border border-cyan-400/25 text-cyan-200 text-xs font-medium flex items-center gap-1.5 hover:border-cyan-400/45 disabled:opacity-50"
+                >
+                  <MSym name="cleaning_services" size={15} />
+                  {getText(lang, 'syncCleanPending')}
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-2">
@@ -710,6 +854,16 @@ export const SettingsView: React.FC<{
                   {getText(lang, 'syncSignup')}
                 </button>
               </div>
+              {data.syncQueue.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmCleanPendingOpen(true)}
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#16243D] border border-slate-400/20 text-[#CBD5E1] text-xs font-medium flex items-center justify-center gap-1.5 hover:border-cyan-400/35"
+                >
+                  <MSym name="cleaning_services" size={15} />
+                  {getText(lang, 'syncCleanPending')}
+                </button>
+              )}
             </div>
           )}
 
@@ -739,6 +893,15 @@ export const SettingsView: React.FC<{
               </div>
             </div>
           )}
+        </div>
+        <div className="mt-3">
+          <AiMemoryCard
+            onRequestLogin={() => {
+              setAuthErr(null);
+              setAuthMsg(null);
+              setAuthSheet('login');
+            }}
+          />
         </div>
       </section>
       )}
@@ -772,6 +935,12 @@ export const SettingsView: React.FC<{
               <MenuRow icon="lock" title={getText(lang, 'pinLockNow')} onClick={lockAppNow} />
             </>
           )}
+          <MenuRow
+            icon={hiddenNotesMeta.icon}
+            title={hiddenNotesMeta.title}
+            subtitle={hiddenNotesMeta.subtitle}
+            onClick={() => setHiddenNotesSheetOpen(true)}
+          />
         </div>
       </section>
       )}
@@ -870,7 +1039,7 @@ export const SettingsView: React.FC<{
         </div>
         <div>
           <div className="text-sm font-medium text-[#E8EFF8]">ငွေစာရင်း Finance</div>
-          <div className="text-xs text-[#9BB0C9]">MMK (Ks / ကျပ်) · {currentThemeName} · Supabase finance_web_v1</div>
+          <div className="text-xs text-[#9BB0C9]">MMK, JPY, THB, USD (ကျပ်) · {currentThemeName} · Supabase finance_web_v1</div>
         </div>
       </div>
 
@@ -918,6 +1087,101 @@ export const SettingsView: React.FC<{
         open={iconSheetOpen}
         onClose={() => setIconSheetOpen(false)}
       />
+
+      {/* AI Model Router Bottom Sheet (Auto default + manual override + Refresh Models) */}
+      <BottomSheet
+        open={aiModelSheetOpen}
+        onClose={() => setAiModelSheetOpen(false)}
+        title={lang === 'en' ? 'AI Model Routing' : 'AI Model ရွေးချယ်မှု'}
+      >
+        <div className="space-y-3">
+          <button
+            type="button"
+            onClick={() => updateAiPref({ mode: 'auto', manualModel: aiModelPref.manualModel })}
+            className={`w-full rounded-2xl border p-3.5 text-left transition-colors ${
+              aiModelPref.mode === 'auto'
+                ? 'bg-cyan-400/12 border-cyan-400/50'
+                : 'bg-[#16243D] border-slate-400/12 hover:bg-[#1D2E4D]'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-[#E8EFF8]">
+                {lang === 'en' ? 'Auto (Recommended)' : 'Auto (အလိုအလျောက်)'}
+              </div>
+              {aiModelPref.mode === 'auto' && <MSym name="check" size={20} className="text-cyan-300 shrink-0" />}
+            </div>
+            <div className="mt-1.5 space-y-1 text-xs text-[#9BB0C9] leading-relaxed">
+              <div>• Fast ({FAST_MODEL}): {lang === 'en' ? 'Receipt scan, quick checks' : 'ပြေစာစကန်၊ အမြန်မေးခွန်း'}</div>
+              <div>• Balanced ({BALANCED_MODEL}): {lang === 'en' ? 'Normal Nova chat & advice' : 'Nova စကားပြော၊ နေ့စဉ်အကြံပြု'}</div>
+              <div>• Deep: {lang === 'en' ? 'Multi-month analysis (falls back automatically)' : 'လအလိုက် သုံးသပ်ချက် (မရလျှင် အလိုအလျောက် ဆင်း)'}</div>
+            </div>
+          </button>
+
+          <div
+            className={`rounded-2xl border p-3.5 space-y-2.5 transition-colors ${
+              aiModelPref.mode === 'manual'
+                ? 'bg-cyan-400/12 border-cyan-400/50'
+                : 'bg-[#16243D] border-slate-400/12'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => updateAiPref({ mode: 'manual', manualModel: aiModelPref.manualModel })}
+              className="w-full flex items-center justify-between gap-2 text-left"
+            >
+              <div>
+                <div className="text-sm font-semibold text-[#E8EFF8]">
+                  {lang === 'en' ? 'Manual Override' : 'ကိုယ်တိုင် ရွေးချယ်ရန် (Manual)'}
+                </div>
+                <div className="text-xs text-[#9BB0C9]">
+                  {lang === 'en'
+                    ? 'Still falls back safely if unavailable or timed out.'
+                    : 'အသုံးမပြုနိုင်ပါက အမြန်ဆုံး Model သို့ အလိုအလျောက် ပြောင်းပေးပါမည်။'}
+                </div>
+              </div>
+              {aiModelPref.mode === 'manual' && <MSym name="check" size={20} className="text-cyan-300 shrink-0" />}
+            </button>
+
+            <select
+              value={aiModelPref.manualModel}
+              onChange={(e) => updateAiPref({ mode: 'manual', manualModel: e.target.value })}
+              aria-label={lang === 'en' ? 'Select AI model' : 'AI Model ရွေးချယ်ပါ'}
+              className="w-full min-h-[42px] rounded-xl bg-[#0F1A2E] border border-slate-400/20 px-3 text-xs text-[#E8EFF8] focus:outline-none focus:border-cyan-400"
+            >
+              {availableAiModels.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {getTierLabel(m.tier)} · {m.id}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="text-[11px] text-[#8BA2BE] truncate">
+              {cachedModelsInfo?.fetchedAt
+                ? `${lang === 'en' ? 'Cached:' : 'သိမ်းဆည်းချိန်:'} ${new Date(cachedModelsInfo.fetchedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                : lang === 'en'
+                ? 'Using built-in active models'
+                : 'မူလ အသင့်သုံး Model စာရင်း'}
+            </span>
+            <button
+              type="button"
+              disabled={modelsRefreshing}
+              onClick={handleRefreshAiModels}
+              className="min-h-[34px] px-3 rounded-xl bg-[#16243D] border border-cyan-400/25 text-cyan-200 text-xs font-medium flex items-center gap-1.5 hover:bg-[#1D2E4D] disabled:opacity-50 shrink-0"
+            >
+              <MSym name="refresh" size={15} className={modelsRefreshing ? 'animate-spin' : ''} />
+              {lang === 'en' ? 'Refresh Models' : 'Refresh Models'}
+            </button>
+          </div>
+
+          {modelsFeedback && (
+            <div className="rounded-xl bg-[#0B1426] border border-slate-400/15 px-3 py-2 text-xs text-[#CBD5E1]">
+              {modelsFeedback}
+            </div>
+          )}
+        </div>
+      </BottomSheet>
 
       {/* Salary Day Picker Sheet */}
       <BottomSheet open={salarySheet} onClose={() => setSalarySheet(false)} title={getText(lang, 'salaryDayPick')}>
@@ -1032,6 +1296,24 @@ export const SettingsView: React.FC<{
           setConfirmDemoDeleteOpen(false);
         }}
         onCancel={() => setConfirmDemoDeleteOpen(false)}
+      />
+      <ConfirmDialog
+        open={confirmCleanPendingOpen}
+        title={getText(lang, 'syncCleanConfirmTitle')}
+        message={getText(lang, 'syncCleanConfirmMsg')}
+        confirmLabel={getText(lang, 'syncCleanPending')}
+        onConfirm={() => {
+          setConfirmCleanPendingOpen(false);
+          cleanStalePendingQueue();
+          if (authSession) {
+            void syncNow();
+          }
+        }}
+        onCancel={() => setConfirmCleanPendingOpen(false)}
+      />
+      <HiddenNotesSettingsSheet
+        open={hiddenNotesSheetOpen}
+        onClose={() => setHiddenNotesSheetOpen(false)}
       />
     </div>
   );

@@ -3,6 +3,7 @@ import { Debt, RecurringFrequency, RecurringRule, SavingsGoal } from '../types';
 import { useFinance } from '../context/FinanceContext';
 import { daysBetween, formatBurmeseDate, formatMoney, getAmountToneClass, safeParseNumber, todayDateStr } from '../utils/format';
 import { checkDebtOverpay, checkGoalContributionWarning } from '../utils/financeHelpers';
+import { buildDebtReminderText, copyTextToClipboard } from '../utils/currency';
 import { DynamicIcon, PALETTE_COLORS } from '../utils/icons';
 import { BottomSheet, ConfirmDialog, EmptyState, FieldPickerButton } from './UI';
 import { PeriodSwitcher } from './SharedFinance';
@@ -25,17 +26,17 @@ const SubHeader: React.FC<{
           type="button"
           onClick={onBack}
           aria-label={getText(lang, 'back')}
-          className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-[#0F1A2E] border border-slate-400/15 text-[#CBD5E1] hover:text-cyan-300 shrink-0"
+          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#101C32] border border-[rgba(148,163,184,0.16)] text-[#CBD5E1] hover:text-cyan-300 shrink-0"
         >
           <MSym name="arrow_back" size={20} />
         </button>
-        <h1 className="text-base sm:text-lg font-bold text-[#E8EFF8] truncate">{title}</h1>
+        <h1 className="text-base sm:text-lg font-bold text-[#E8EFF8] leading-relaxed truncate">{title}</h1>
       </div>
       {actionLabel && onAction && (
         <button
           type="button"
           onClick={onAction}
-          className="min-h-[40px] px-3.5 rounded-2xl bg-cyan-400 text-[#061220] text-xs font-bold flex items-center gap-1 hover:bg-cyan-300 whitespace-nowrap shrink-0"
+          className="min-h-[44px] px-3.5 rounded-2xl bg-cyan-400 text-[#061220] text-xs font-bold flex items-center gap-1 hover:bg-cyan-300 whitespace-nowrap shrink-0"
         >
           <MSym name="add" size={16} /> {actionLabel}
         </button>
@@ -101,7 +102,7 @@ export const BudgetsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => 
           {budgetUsages.map((b) => {
             const pct = Math.min(100, Math.round(b.percent));
             return (
-              <div key={b.budget.id} className={`rounded-[24px] bg-[#0F1A2E] border p-4 space-y-3 ${b.overspent ? 'border-rose-400/45' : 'border-slate-400/12'}`}>
+              <div key={b.budget.id} className={`rounded-2xl bg-[#101C32] border p-4 space-y-3 ${b.overspent ? 'border-rose-400/45' : 'border-[rgba(148,163,184,0.16)]'}`}>
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-3 min-w-0">
                     <div
@@ -389,7 +390,7 @@ export const RecurringManager: React.FC<{ onBack: () => void }> = ({ onBack }) =
 
 // --- 3. Debts Manager ---
 export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
-  const { data, lang, saveDebt, deleteDebt, recordDebtPayment, settleDebt, totalReceivable, totalPayable } = useFinance();
+  const { data, lang, saveDebt, deleteDebt, recordDebtPayment, settleDebt, totalReceivable, totalPayable, showSnackbar } = useFinance();
   const [filter, setFilter] = useState<'all' | 'payable' | 'receivable'>('all');
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editing, setEditing] = useState<Debt | null>(null);
@@ -488,21 +489,36 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 ? lang === 'en' ? 'Received' : 'ရပြီး'
                 : lang === 'en' ? 'Paid' : 'ဆပ်ပြီး';
             return (
-              <div key={d.id} className={`rounded-[24px] bg-[#0F1A2E] border p-4 space-y-3 ${d.settled ? 'border-emerald-400/25 opacity-80' : overdue ? 'border-rose-400/50' : 'border-slate-400/12'}`}>
+              <div key={d.id} className={`rounded-2xl bg-[#101C32] border p-4 space-y-3 ${d.settled ? 'border-emerald-400/25 opacity-80' : overdue ? 'border-rose-400/50' : 'border-[rgba(148,163,184,0.16)]'}`}>
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
-                    <div className="text-sm font-semibold text-[#E8EFF8] break-words">
+                    <div className="text-sm font-semibold text-[#E8EFF8] leading-relaxed break-words">
                       {d.person}{d.phone ? <span className="text-xs font-normal text-[#9BB0C9] ml-1.5 tabular-nums">({d.phone})</span> : null} · {d.type === 'receivable' ? (lang === 'en' ? 'Receivable' : 'ရရန်') : (lang === 'en' ? 'Payable' : 'ပေးရန်')}
                     </div>
-                    <div className={`text-xs mt-0.5 break-words ${overdue ? 'text-rose-300 font-medium' : 'text-[#9BB0C9]'}`}>
+                    <div className={`text-xs leading-relaxed mt-0.5 break-words ${overdue ? 'text-rose-300 font-medium' : 'text-[#9BB0C9]'}`}>
                       {d.settled ? settledLabel : (lang === 'en' ? `Due ${d.dueDate}` : `နောက်ဆုံးရက် ${formatBurmeseDate(d.dueDate)}`)}
                       {overdue ? (lang === 'en' ? ' · Overdue' : ' · ရက်လွန်နေပါသည်') : ''}
                       {wName ? ` · ${wName}` : ''}
                     </div>
+                    {(d.linkedTxId || d.transactionNo) && (
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        {d.linkedTxId && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-400/12 border border-cyan-400/25 text-xs font-medium text-cyan-200">
+                            <MSym name="handshake" size={13} />
+                            {lang === 'en' ? 'Linked Tx' : 'မှတ်တမ်းချိတ်ဆက်ပြီး'}
+                          </span>
+                        )}
+                        {d.transactionNo && (
+                          <span className="text-xs font-mono text-[#9BB0C9] tabular-nums truncate max-w-full">
+                            Tx: {d.transactionNo}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <div className="text-right shrink-0">
                     <div className={`text-sm font-bold tabular-nums ${d.type === 'receivable' ? 'text-emerald-400' : 'text-rose-400'}`}>{fmtMoney(remaining)}</div>
-                    <div className="text-[11px] text-[#9BB0C9] tabular-nums">
+                    <div className="text-xs text-[#9BB0C9] tabular-nums">
                       {d.paidAmount > 0
                         ? `${settledLabel} ${fmtMoney(d.paidAmount)} / ${fmtMoney(d.amount)}`
                         : `${lang === 'en' ? 'Total' : 'စုစုပေါင်း'} ${fmtMoney(d.amount)}`}
@@ -518,7 +534,7 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                       <button
                         type="button"
                         onClick={() => { setPayDebt(d); setPayAmtRaw(String(remaining)); setPayWalletId(d.walletId || data.wallets[0]?.id || ''); }}
-                        className="min-h-[34px] px-3 rounded-xl bg-cyan-400/15 text-cyan-200 text-xs font-semibold"
+                        className="min-h-[44px] px-3 rounded-xl bg-cyan-400/15 text-cyan-200 text-xs font-semibold"
                       >
                         {d.type === 'receivable'
                           ? (lang === 'en' ? 'Receive Repayment' : 'အကြွေးပြန်ရရန်')
@@ -527,19 +543,40 @@ export const DebtsManager: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                       <button
                         type="button"
                         onClick={() => { setScanDebt(d); setScanOpen(true); }}
-                        className="min-h-[34px] px-2.5 rounded-xl bg-[#16243D] border border-cyan-400/30 text-cyan-200 text-xs font-semibold flex items-center gap-1"
+                        className="min-h-[44px] px-3 rounded-xl bg-[#16243D] border border-cyan-400/30 text-cyan-200 text-xs font-semibold flex items-center gap-1"
                       >
-                        <MSym name="document_scanner" size={15} />
+                        <MSym name="document_scanner" size={16} />
                         {lang === 'en' ? 'Scan' : 'ပြေစာစကန်'}
                       </button>
-                      <button type="button" onClick={() => settleDebt(d.id)} className="min-h-[34px] px-3 rounded-xl bg-emerald-500/15 text-emerald-300 text-xs font-semibold">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const msg = buildDebtReminderText(d, lang);
+                          const ok = await copyTextToClipboard(msg);
+                          showSnackbar(
+                            ok
+                              ? lang === 'en'
+                                ? `Reminder copied for ${d.person}`
+                                : `${d.person} အတွက် သတိပေးစာ ကူးယူပြီးပါပြီ`
+                              : lang === 'en'
+                                ? 'Could not copy reminder'
+                                : 'သတိပေးစာ ကူးယူ၍ မရပါ',
+                            ok ? 'success' : 'error'
+                          );
+                        }}
+                        className="min-h-[44px] px-3 rounded-xl bg-[#16243D] border border-slate-400/20 text-[#E8EFF8] hover:border-cyan-400/40 text-xs font-semibold flex items-center gap-1"
+                      >
+                        <MSym name="content_copy" size={15} className="text-amber-300" />
+                        {lang === 'en' ? 'Copy Reminder' : 'သတိပေးစာ ကူးမည်'}
+                      </button>
+                      <button type="button" onClick={() => settleDebt(d.id)} className="min-h-[44px] px-3 rounded-xl bg-emerald-500/15 text-emerald-300 text-xs font-semibold">
                         {lang === 'en' ? 'Settle' : 'ကျေအေးပြီး'}
                       </button>
                     </div>
                   ) : (
                     <span className="text-xs text-emerald-400 flex items-center gap-1"><MSym name="check_circle" size={16} filled /> {settledLabel}</span>
                   )}
-                  <button type="button" onClick={() => setDeleting(d)} aria-label={getText(lang, 'delete')} className="p-2 rounded-xl text-rose-300 hover:bg-rose-500/15"><MSym name="delete" size={17} /></button>
+                  <button type="button" onClick={() => setDeleting(d)} aria-label={getText(lang, 'delete')} className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-rose-300 hover:bg-rose-500/15"><MSym name="delete" size={18} /></button>
                 </div>
               </div>
             );

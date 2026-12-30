@@ -30,18 +30,31 @@ export const BottomSheet: React.FC<{
       aria-modal="true"
       aria-label={title}
     >
-      <div className="absolute inset-0 bg-[#040914]/75 backdrop-blur-sm" style={{ backgroundColor: 'var(--bg-overlay, rgba(4, 9, 20, 0.80))', backdropFilter: 'blur(6px)', WebkitBackdropFilter: 'blur(6px)' }} onClick={onClose} />
       <div
-        className={`relative z-10 w-full ${maxWidthClass} max-h-[88dvh] flex flex-col bg-[#101C32] border border-slate-400/20 rounded-t-[28px] sm:rounded-[28px] shadow-2xl shadow-black/50 animate-sheet-up`}
+        className="absolute inset-0"
+        style={{
+          backgroundColor: 'var(--bg-overlay, rgba(3, 7, 16, 0.72))',
+          backdropFilter: 'blur(6px)',
+          WebkitBackdropFilter: 'blur(6px)',
+        }}
+        onClick={onClose}
+      />
+      <div
+        data-modal-surface="true"
+        style={{
+          backgroundColor: 'var(--bg-dialog, #101C32)',
+          borderColor: 'var(--modal-border, rgba(34, 211, 238, 0.22))',
+        }}
+        className={`relative z-10 w-full ${maxWidthClass} max-h-[88dvh] flex flex-col bg-[#101C32] border border-[rgba(34,211,238,0.22)] rounded-t-2xl sm:rounded-2xl shadow-2xl shadow-black/70 animate-sheet-up`}
       >
         <div className="sm:hidden w-10 h-1 rounded-full bg-slate-500/50 mx-auto mt-3 shrink-0" />
-        <div className="flex items-center justify-between px-5 pt-4 pb-3 border-b border-slate-400/12 shrink-0">
-          <h3 className="text-base font-semibold text-[#E8EFF8] truncate pr-2">{title}</h3>
+        <div className="flex items-center justify-between px-5 pt-4 pb-3 border-b border-[rgba(148,163,184,0.16)] shrink-0">
+          <h3 className="text-base font-semibold text-[#E8EFF8] leading-relaxed truncate pr-2">{title}</h3>
           <button
             type="button"
             onClick={onClose}
             aria-label={getText(lang, 'close')}
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full text-slate-400 hover:text-slate-100 hover:bg-slate-400/10 transition-colors shrink-0"
+            className="m3-state-layer min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-slate-400 hover:text-slate-100 hover:bg-slate-400/10 shrink-0"
           >
             <MSym name="close" size={20} />
           </button>
@@ -75,8 +88,23 @@ export const ConfirmDialog: React.FC<{
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 animate-fade-in" role="alertdialog" aria-modal="true">
-      <div className="absolute inset-0 bg-[#040914]/80 backdrop-blur-sm" style={{ backgroundColor: 'var(--bg-overlay, rgba(4, 9, 20, 0.82))', backdropFilter: 'blur(6px)', WebkitBackdropFilter: 'blur(6px)' }} onClick={onCancel} />
-      <div className="relative z-10 w-full max-w-sm rounded-[28px] bg-[#13213A] border border-slate-400/20 p-6 shadow-2xl animate-sheet-up">
+      <div
+        className="absolute inset-0"
+        style={{
+          backgroundColor: 'var(--bg-overlay, rgba(3, 7, 16, 0.72))',
+          backdropFilter: 'blur(6px)',
+          WebkitBackdropFilter: 'blur(6px)',
+        }}
+        onClick={onCancel}
+      />
+      <div
+        data-modal-surface="true"
+        style={{
+          backgroundColor: 'var(--bg-confirm, #101C32)',
+          borderColor: 'var(--modal-border, rgba(34, 211, 238, 0.22))',
+        }}
+        className="relative z-10 w-full max-w-sm rounded-2xl bg-[#101C32] border border-[rgba(34,211,238,0.22)] p-6 shadow-2xl shadow-black/70 animate-sheet-up"
+      >
         <div className="flex items-start gap-3">
           {danger && (
             <div className="h-10 w-10 rounded-2xl bg-rose-500/15 text-rose-400 flex items-center justify-center shrink-0">
@@ -84,7 +112,7 @@ export const ConfirmDialog: React.FC<{
             </div>
           )}
           <div className="min-w-0">
-            <h4 className="text-base font-semibold text-[#E8EFF8]">{title}</h4>
+            <h4 className="text-base font-semibold text-[#E8EFF8] leading-relaxed">{title}</h4>
             <p className="mt-1.5 text-sm text-[#9BB0C9] leading-relaxed">{message}</p>
           </div>
         </div>
@@ -92,7 +120,7 @@ export const ConfirmDialog: React.FC<{
           <button
             type="button"
             onClick={onCancel}
-            className="min-h-[42px] px-4 rounded-2xl text-sm font-medium text-[#CBD5E1] bg-slate-400/10 hover:bg-slate-400/20 transition-colors whitespace-nowrap"
+            className="m3-state-layer min-h-[44px] px-4 rounded-2xl text-sm font-medium text-[#CBD5E1] bg-slate-400/10 hover:bg-slate-400/20 whitespace-nowrap"
           >
             {cancelLabel || getText(lang, 'cancel')}
           </button>
@@ -102,7 +130,7 @@ export const ConfirmDialog: React.FC<{
               onConfirm();
               onCancel();
             }}
-            className={`min-h-[42px] px-4 rounded-2xl text-sm font-semibold transition-colors whitespace-nowrap ${
+            className={`m3-state-layer min-h-[44px] px-4 rounded-2xl text-sm font-semibold whitespace-nowrap ${
               danger
                 ? 'bg-rose-500 text-white hover:bg-rose-600'
                 : 'bg-cyan-400 text-[#061220] hover:bg-cyan-300'
@@ -171,17 +199,17 @@ export const EmptyState: React.FC<{
   actionLabel?: string;
   onAction?: () => void;
 }> = ({ icon, title, description, actionLabel, onAction }) => (
-  <div className="flex flex-col items-center justify-center text-center py-10 px-5 rounded-[24px] bg-[#0F1A2E] border border-slate-400/12">
-    <div className="m3-tonal-chip h-14 w-14 rounded-2xl flex items-center justify-center mb-3">
+  <div className="flex flex-col items-center justify-center text-center py-8 px-5 rounded-2xl bg-[#101C32] border border-[rgba(148,163,184,0.16)]">
+    <div className="m3-tonal-chip h-12 w-12 rounded-2xl flex items-center justify-center mb-2.5">
       {icon}
     </div>
-    <h4 className="text-sm font-semibold text-[#E8EFF8]">{title}</h4>
+    <h4 className="text-sm font-semibold text-[#E8EFF8] leading-relaxed">{title}</h4>
     <p className="mt-1 text-xs text-[#9BB0C9] max-w-xs leading-relaxed">{description}</p>
     {actionLabel && onAction && (
       <button
         type="button"
         onClick={onAction}
-        className="mt-4 min-h-[40px] px-4 rounded-2xl bg-cyan-400 text-[#061220] text-xs font-semibold hover:bg-cyan-300 transition-colors whitespace-nowrap"
+        className="m3-state-layer mt-4 min-h-[44px] px-4 rounded-2xl bg-cyan-400/12 border border-cyan-400/35 text-cyan-200 text-xs font-semibold hover:bg-cyan-400/20 whitespace-nowrap"
       >
         {actionLabel}
       </button>
@@ -203,7 +231,7 @@ export const FieldPickerButton: React.FC<{
     <button
       type="button"
       onClick={onClick}
-      className="w-full min-h-[56px] flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-[#16243D] border border-slate-400/15 hover:border-cyan-400/40 active:scale-[0.99] transition-all text-left"
+      className="m3-state-layer w-full min-h-[56px] flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-[#15233E] border border-[rgba(148,163,184,0.16)] hover:border-cyan-400/40 text-left"
     >
       <div className="flex items-center gap-3 min-w-0">
         {icon &&

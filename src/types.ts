@@ -1,5 +1,13 @@
 export type TransactionType = 'income' | 'expense' | 'transfer';
 
+export type CurrencyCode = 'MMK' | 'JPY' | 'THB' | 'USD';
+
+export interface FxRates {
+  JPY: number;
+  THB: number;
+  USD: number;
+}
+
 export interface Wallet {
   id: string;
   name: string;
@@ -44,10 +52,14 @@ export interface Transaction {
   linkedRecurringId?: string;
   linkedDebtId?: string;
   linkedGoalId?: string;
+  transactionNo?: string;
   txNo?: string;
   source?: 'manual' | 'ai_scan' | 'reconcile' | 'debt';
   clientRequestId?: string;
   isDemo?: boolean;
+  currency?: CurrencyCode;
+  originalAmount?: number;
+  fxRateToMmk?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -133,9 +145,12 @@ export interface Debt {
   phone?: string;
   amount: number;
   paidAmount: number;
+  date?: string; // YYYY-MM-DD (originating lending/borrowing date)
   dueDate: string; // YYYY-MM-DD
   note?: string;
   walletId?: string;
+  linkedTxId?: string;
+  transactionNo?: string;
   settled: boolean;
   payments: DebtPayment[];
   isDemo?: boolean;
@@ -331,8 +346,12 @@ export interface AppSettings {
   avatarAnimatedId?: AnimatedAvatarId;
   avatarPhotoDataUrl?: string;
   avatarColor?: string;
+  avatarUpdatedAt?: string;
   appIconId?: string;
   appBadgeEnabled?: boolean;
+  aiModelMode?: 'auto' | 'manual';
+  aiModelOverride?: string;
+  fxRates?: FxRates;
 }
 
 export interface AppDataState {
@@ -352,6 +371,20 @@ export interface AppDataState {
   settings: AppSettings;
   templates?: TransactionTemplate[];
   entryMemory?: EntryMemory;
+  aiMemory?: {
+    memoryEnabled: boolean;
+    novaTone: 'advisor' | 'concise' | 'strict_saver';
+    customInstruction: string;
+    goals: string[];
+    merchantMappings: Record<string, { category: string; walletId: string; updatedAt: number }>;
+    notificationRules: {
+      priorityDebtDue: boolean;
+      budgetWarn80: boolean;
+      recurringBillSoon: boolean;
+      quietMode: boolean;
+    };
+    memoryUpdatedAt: number;
+  };
   tombstones?: SyncTombstones;
   demoStatus?: 'none' | 'loaded' | 'cleared';
   demoCleared?: boolean;
@@ -413,6 +446,13 @@ export interface NovaMessage {
   mode?: 'finance' | 'general';
   actions?: NovaAction[];
   timestamp: string;
+  aiMeta?: {
+    model: string;
+    tier: 'fast' | 'balanced' | 'deep';
+    mode: 'auto' | 'manual';
+    elapsedMs: number;
+    fallbackUsed?: boolean;
+  };
 }
 
 export interface AuthSession {
@@ -552,6 +592,7 @@ export interface PendingSyncConflict {
 export type SyncErrorReason =
   | 'network'
   | 'auth'
+  | 'server'
   | 'not_found'
   | 'format'
   | 'oversight'

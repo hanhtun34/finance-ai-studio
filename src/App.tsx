@@ -45,6 +45,15 @@ import {
   setStoredAppIconId,
   syncAppBadge,
 } from './utils/appIcons';
+import { PinNudgeBanner } from './components/PinNudgeBanner';
+import {
+  dismissPinNudge,
+  getPinNudgeDismissedAt,
+  hasRealFinanceData,
+  shouldShowPinNudge,
+} from './utils/pinNudge';
+import { getActiveSidebarKey } from './utils/navHelpers';
+import { getSupabaseConfigStatus, isValidAuthSession } from './utils/supabaseSync';
 
 const NAV_ITEMS: Array<{ id: MainTab; labelKey: StringKey; icon: string }> = [
   { id: 'home', labelKey: 'navHome', icon: 'home' },
@@ -55,9 +64,12 @@ const NAV_ITEMS: Array<{ id: MainTab; labelKey: StringKey; icon: string }> = [
 ];
 
 const AppShell: React.FC = () => {
-  const { isOnline, data, lang, dueRecurringRules } = useFinance();
+  const { isOnline, data, lang, dueRecurringRules, authSession } = useFinance();
   const notifications = useAppNotifications();
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [pinNudgeDismissedAt, setPinNudgeDismissedAt] = useState<number | null>(() =>
+    getPinNudgeDismissedAt()
+  );
 
   useEffect(() => {
     const iconId = data.settings.appIconId || getStoredAppIconId();
@@ -146,7 +158,26 @@ const AppShell: React.FC = () => {
   const handleNavigate = (tab: MainTab, section?: SubSection) => {
     setActiveTab(tab);
     setSubSection(section ?? null);
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  };
+
+  const activeSidebarKey = getActiveSidebarKey(activeTab, subSection);
+  const showPinNudge = shouldShowPinNudge({
+    pinEnabled: Boolean(data.settings.pinEnabled),
+    pinHash: data.settings.pinHash,
+    hasRealData: hasRealFinanceData(data),
+    syncConfigured: getSupabaseConfigStatus().configured,
+    syncAuthenticated: isValidAuthSession(authSession),
+    lastSyncedAt: data.settings.lastSyncedAt,
+    dismissedAtMs: pinNudgeDismissedAt,
+  });
+
+  const handleDismissPinNudge = () => {
+    const savedAt = dismissPinNudge();
+    setPinNudgeDismissedAt(savedAt);
   };
 
   const openNewTx = (preset?: TransactionPreset) => {
@@ -301,14 +332,15 @@ const AppShell: React.FC = () => {
 
         <nav className="space-y-1 flex-1 overflow-y-auto min-h-0 pr-0.5">
           {NAV_ITEMS.map((item) => {
-            const active = activeTab === item.id && !subSection;
+            const active = activeSidebarKey === `tab:${item.id}`;
             return (
               <button
                 key={item.id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => handleNavigate(item.id)}
                 className={`m3-rail-item m3-state-layer w-full min-h-[48px] px-4 flex items-center gap-3 text-sm whitespace-nowrap ${
-                  active ? 'm3-rail-item-active font-semibold' : 'font-medium text-[#D1DEEE]'
+                  active ? 'm3-rail-item-active font-semibold' : 'font-medium text-[#D1DEEE] bg-transparent'
                 }`}
               >
                 <MSym name={item.icon} size={22} filled={active} />
@@ -325,18 +357,24 @@ const AppShell: React.FC = () => {
                 ['debts', 'debts'],
                 ['savings', 'savingsGoals'],
               ] as Array<[Exclude<SubSection, null>, StringKey]>
-            ).map(([sec, key]) => (
-              <button
-                key={sec}
-                type="button"
-                onClick={() => handleNavigate('settings', sec)}
-                className={`w-full min-h-[40px] px-3.5 py-2 rounded-xl text-left text-[13px] leading-snug font-medium transition-colors whitespace-normal break-words ${
-                  subSection === sec ? 'bg-cyan-400/14 text-cyan-200' : 'text-[#C2D2E6] hover:text-[#F1F5F9] hover:bg-[#13223D]/80'
-                }`}
-              >
-                {getText(lang, key)}
-              </button>
-            ))}
+            ).map(([sec, key]) => {
+              const active = activeSidebarKey === `sub:${sec}`;
+              return (
+                <button
+                  key={sec}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => handleNavigate('settings', sec)}
+                  className={`w-full min-h-[44px] px-3.5 py-2 rounded-xl text-left text-[13px] leading-relaxed transition-colors whitespace-normal break-words ${
+                    active
+                      ? 'bg-cyan-400/16 text-cyan-200 font-semibold'
+                      : 'text-[#C2D2E6] font-medium bg-transparent hover:text-[#F1F5F9] hover:bg-[#15233E]/80'
+                  }`}
+                >
+                  {getText(lang, key)}
+                </button>
+              );
+            })}
           </div>
         </nav>
 
@@ -354,7 +392,7 @@ const AppShell: React.FC = () => {
       {/* Main Workspace */}
       <div className="flex-1 flex flex-col min-w-0 lg:pl-[272px]">
         {/* Compact Mobile Top Header */}
-        <header className="lg:hidden sticky top-0 z-30 h-14 px-4 bg-[#08101E]/90 backdrop-blur-md border-b border-slate-400/10 flex items-center justify-between gap-2">
+        <header className="lg:hidden sticky top-0 z-30 h-14 px-4 bg-[#080E1A]/90 backdrop-blur-md border-b border-[rgba(148,163,184,0.16)] flex items-center justify-between gap-2">
           <span className="text-base font-extrabold text-[#F1F5F9] tracking-tight whitespace-nowrap truncate">
             {getText(lang, 'appName')}
           </span>
@@ -369,7 +407,7 @@ const AppShell: React.FC = () => {
               type="button"
               onClick={() => setNotificationsOpen(true)}
               aria-label={lang === 'en' ? 'Notifications' : 'အသိပေးချက်များ'}
-              className="relative h-10 w-10 rounded-xl bg-[#0F1A2E] border border-slate-400/15 flex items-center justify-center text-[#E8EFF8] shrink-0 active:scale-95 transition-transform"
+              className="relative h-11 w-11 rounded-xl bg-[#101C32] border border-[rgba(148,163,184,0.16)] flex items-center justify-center text-[#E8EFF8] shrink-0 active:scale-95 transition-transform"
             >
               <Bell size={20} />
               {notifications.length > 0 && (
@@ -409,6 +447,12 @@ const AppShell: React.FC = () => {
 
         {/* Content Viewport */}
         <main className="app-main-content flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-4 sm:py-6 pb-56 lg:pb-36 min-w-0">
+          {showPinNudge && (
+            <PinNudgeBanner
+              onOpenPinSettings={() => handleNavigate('settings')}
+              onDismiss={handleDismissPinNudge}
+            />
+          )}
           {renderMainContent()}
         </main>
       </div>
@@ -427,7 +471,7 @@ const AppShell: React.FC = () => {
             type="button"
             {...makeBarPressProps('income')}
             title={lang === 'en' ? 'Tap: full form · Hold: Quick Add' : 'နှိပ်: အပြည့်အစုံ · ဖိထား: အမြန်ထည့်'}
-            className="m3-state-layer min-h-[42px] px-4 rounded-full bg-emerald-500/18 text-emerald-300 hover:bg-emerald-500/26 flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap select-none"
+            className="m3-state-layer min-h-[44px] px-4 rounded-full bg-emerald-500/18 text-emerald-300 hover:bg-emerald-500/26 flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap select-none"
           >
             <MSym name="add" size={18} />
             {getText(lang, 'quickIncome')}
@@ -436,7 +480,7 @@ const AppShell: React.FC = () => {
             type="button"
             {...makeBarPressProps('expense')}
             title={lang === 'en' ? 'Tap: full form · Hold: Quick Add' : 'နှိပ်: အပြည့်အစုံ · ဖိထား: အမြန်ထည့်'}
-            className="m3-state-layer min-h-[42px] px-4 rounded-full bg-rose-500/18 text-rose-300 hover:bg-rose-500/26 flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap select-none"
+            className="m3-state-layer min-h-[44px] px-4 rounded-full bg-rose-500/18 text-rose-300 hover:bg-rose-500/26 flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap select-none"
           >
             <MSym name="remove" size={18} />
             {getText(lang, 'quickExpense')}
@@ -445,7 +489,7 @@ const AppShell: React.FC = () => {
             type="button"
             {...makeBarPressProps('transfer')}
             title={lang === 'en' ? 'Tap: full form · Hold: Quick Add' : 'နှိပ်: အပြည့်အစုံ · ဖိထား: အမြန်ထည့်'}
-            className="m3-state-layer min-h-[42px] px-4 rounded-full bg-cyan-400/18 text-cyan-200 hover:bg-cyan-400/26 flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap select-none"
+            className="m3-state-layer min-h-[44px] px-4 rounded-full bg-cyan-400/18 text-cyan-200 hover:bg-cyan-400/26 flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap select-none"
           >
             <MSym name="swap_horiz" size={18} />
             {getText(lang, 'quickTransfer')}
@@ -471,7 +515,7 @@ const AppShell: React.FC = () => {
           <button
             type="button"
             {...makeBarPressProps('income')}
-            className="m3-state-layer min-h-[40px] px-1.5 rounded-full bg-emerald-500/18 text-emerald-300 flex items-center justify-center gap-1 text-[12px] font-semibold min-w-0 whitespace-nowrap select-none"
+            className="m3-state-layer min-h-[44px] px-1.5 rounded-full bg-emerald-500/18 text-emerald-300 flex items-center justify-center gap-1 text-[12px] font-semibold min-w-0 whitespace-nowrap select-none"
           >
             <MSym name="add" size={18} />
             <span className="leading-tight">{getText(lang, 'quickIncome')}</span>
@@ -479,7 +523,7 @@ const AppShell: React.FC = () => {
           <button
             type="button"
             {...makeBarPressProps('expense')}
-            className="m3-state-layer min-h-[40px] px-1.5 rounded-full bg-rose-500/18 text-rose-300 flex items-center justify-center gap-1 text-[12px] font-semibold min-w-0 whitespace-nowrap select-none"
+            className="m3-state-layer min-h-[44px] px-1.5 rounded-full bg-rose-500/18 text-rose-300 flex items-center justify-center gap-1 text-[12px] font-semibold min-w-0 whitespace-nowrap select-none"
           >
             <MSym name="remove" size={18} />
             <span className="leading-tight">{getText(lang, 'quickExpense')}</span>
@@ -487,7 +531,7 @@ const AppShell: React.FC = () => {
           <button
             type="button"
             {...makeBarPressProps('transfer')}
-            className="m3-state-layer min-h-[40px] px-1.5 rounded-full bg-cyan-400/18 text-cyan-200 flex items-center justify-center gap-1 text-[12px] font-semibold min-w-0 whitespace-nowrap select-none"
+            className="m3-state-layer min-h-[44px] px-1.5 rounded-full bg-cyan-400/18 text-cyan-200 flex items-center justify-center gap-1 text-[12px] font-semibold min-w-0 whitespace-nowrap select-none"
           >
             <MSym name="swap_horiz" size={18} />
             <span className="leading-tight">{getText(lang, 'quickTransfer')}</span>
@@ -502,11 +546,12 @@ const AppShell: React.FC = () => {
         aria-label="Main navigation"
       >
         {NAV_ITEMS.map((item) => {
-          const active = activeTab === item.id && !subSection;
+          const active = activeSidebarKey === `tab:${item.id}`;
           return (
             <button
               key={item.id}
               type="button"
+              aria-current={active ? 'page' : undefined}
               onClick={() => handleNavigate(item.id)}
               className="m3-state-layer min-h-[60px] px-0.5 py-1 flex flex-col items-center justify-center gap-1 min-w-0"
               style={{

@@ -120,14 +120,24 @@ export const CalculatorSheet: React.FC<CalculatorSheetProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[98] bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-[98] flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in"
+      style={{
+        backgroundColor: 'var(--bg-overlay, rgba(3, 7, 16, 0.72))',
+        backdropFilter: 'blur(6px)',
+        WebkitBackdropFilter: 'blur(6px)',
+      }}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-sm rounded-t-3xl sm:rounded-3xl bg-[#0F1A2E] border border-slate-700/60 shadow-2xl overflow-hidden animate-sheet-up pb-safe"
+        data-modal-surface="true"
+        style={{
+          backgroundColor: 'var(--bg-dialog, #101C32)',
+          borderColor: 'var(--modal-border, rgba(34, 211, 238, 0.22))',
+        }}
+        className="w-full max-w-sm rounded-t-2xl sm:rounded-2xl bg-[#101C32] border border-[rgba(34,211,238,0.22)] shadow-2xl overflow-hidden animate-sheet-up pb-safe"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 pt-4 pb-3 border-b border-slate-700/50 flex items-center justify-between">
+        <div className="px-5 pt-4 pb-3 border-b border-[rgba(148,163,184,0.16)] flex items-center justify-between">
           <div className="flex items-center gap-2 text-slate-100 font-bold text-sm">
             <MSym name="calculate" size={18} className="text-cyan-400" />
             <span>{getText(lang, 'calculatorTitle')}</span>
@@ -135,7 +145,7 @@ export const CalculatorSheet: React.FC<CalculatorSheetProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-xl bg-slate-800/80 text-slate-300 flex items-center justify-center hover:bg-slate-700"
+            className="m3-state-layer min-w-[44px] min-h-[44px] rounded-full bg-[#15233E] text-slate-300 flex items-center justify-center hover:bg-slate-700"
             aria-label={getText(lang, 'cancel')}
           >
             <MSym name="close" size={18} />

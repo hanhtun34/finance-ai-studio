@@ -30,22 +30,78 @@ export function exportTransactionsToCsv(state: AppDataState): string {
   const catMap = new Map(state.categories.map((c) => [c.id, c.name]));
   const tagMap = new Map(state.tags.map((t) => [t.id, t.name]));
 
-  const header = ['id', 'date', 'time', 'type', 'amount', 'wallet', 'toWallet', 'category', 'tags', 'note'];
+  const header = ['id', 'date', 'time', 'type', 'amount', 'currency', 'originalAmount', 'fxRateToMmk', 'wallet', 'toWallet', 'category', 'tags', 'Transaction No.', 'note'];
   const rows = state.transactions.map((tx) => [
     tx.id,
     tx.date,
     tx.time,
     tx.type,
     tx.amount,
+    tx.currency || 'MMK',
+    tx.originalAmount ?? tx.amount,
+    tx.fxRateToMmk ?? 1,
     walletMap.get(tx.walletId) || '',
     tx.toWalletId ? walletMap.get(tx.toWalletId) || '' : '',
     tx.categoryId ? catMap.get(tx.categoryId) || '' : '',
     tx.tagIds.map((id) => tagMap.get(id) || '').filter(Boolean).join(';'),
+    (tx.transactionNo ?? tx.txNo ?? '').trim(),
     tx.note,
   ]);
 
   const lines = [header.map(csvEscape).join(','), ...rows.map((r) => r.map(csvEscape).join(','))];
   // Prepend UTF-8 BOM so Excel displays Burmese Unicode properly
+  return '\uFEFF' + lines.join('\r\n');
+}
+
+export function exportMonthlyPeriodToCsv(
+  state: AppDataState,
+  range: { startDate: string; endDate: string; label: string }
+): string {
+  const walletMap = new Map(state.wallets.map((w) => [w.id, w.name]));
+  const catMap = new Map(state.categories.map((c) => [c.id, c.name]));
+  const tagMap = new Map(state.tags.map((t) => [t.id, t.name]));
+
+  const filtered = state.transactions
+    .filter((tx) => tx.date >= range.startDate && tx.date <= range.endDate)
+    .sort((a, b) => (a.date === b.date ? (a.time || '').localeCompare(b.time || '') : a.date.localeCompare(b.date)));
+
+  let totalIncome = 0;
+  let totalExpense = 0;
+  for (const tx of filtered) {
+    if (tx.type === 'income') totalIncome += tx.amount;
+    else if (tx.type === 'expense') totalExpense += tx.amount;
+  }
+
+  const header = ['date', 'time', 'type', 'amountMMK', 'currency', 'originalAmount', 'fxRateToMmk', 'wallet', 'toWallet', 'category', 'tags', 'Transaction No.', 'note'];
+  const rows = filtered.map((tx) => [
+    tx.date,
+    tx.time || '',
+    tx.type,
+    Math.round(tx.amount),
+    tx.currency || 'MMK',
+    tx.originalAmount ?? Math.round(tx.amount),
+    tx.fxRateToMmk ?? 1,
+    walletMap.get(tx.walletId) || '',
+    tx.toWalletId ? walletMap.get(tx.toWalletId) || '' : '',
+    tx.categoryId ? catMap.get(tx.categoryId) || '' : '',
+    tx.tagIds.map((id) => tagMap.get(id) || '').filter(Boolean).join(';'),
+    (tx.transactionNo ?? tx.txNo ?? '').trim(),
+    tx.note || '',
+  ]);
+
+  const summaryRows = [
+    [],
+    ['Period', range.label, `${range.startDate} ~ ${range.endDate}`],
+    ['Total Income (MMK)', Math.round(totalIncome)],
+    ['Total Expense (MMK)', Math.round(totalExpense)],
+    ['Net Balance (MMK)', Math.round(totalIncome - totalExpense)],
+  ];
+
+  const lines = [
+    header.map(csvEscape).join(','),
+    ...rows.map((r) => r.map(csvEscape).join(',')),
+    ...summaryRows.map((r) => r.map(csvEscape).join(',')),
+  ];
   return '\uFEFF' + lines.join('\r\n');
 }
 
@@ -216,6 +272,7 @@ export function parseCsvImport(rawText: string, existing: AppDataState): ImportS
     }
 
     const note = get('note');
+    const rawTxNo = get('Transaction No.') || get('transactionNo') || get('txNo');
     const tagNames = get('tags')
       .split(';')
       .map((s) => s.trim())
@@ -234,6 +291,8 @@ export function parseCsvImport(rawText: string, existing: AppDataState): ImportS
       date: rawDate,
       time: rawTime,
       note,
+      transactionNo: rawTxNo || undefined,
+      txNo: rawTxNo || undefined,
       tagIds,
       createdAt: nowIso,
       updatedAt: nowIso,

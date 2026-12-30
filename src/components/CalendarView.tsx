@@ -3,7 +3,6 @@ import { HiddenNote, HiddenNoteAttachment, Transaction } from '../types';
 import { useFinance } from '../context/FinanceContext';
 import {
   formatBurmeseDate,
-  formatCompactKs,
   generateId,
   MYANMAR_MONTHS,
   MYANMAR_WEEKDAYS_TINY,
@@ -15,6 +14,14 @@ import { TransactionRow } from './SharedFinance';
 import { BottomSheet, ConfirmDialog } from './UI';
 import { MSym } from './MSym';
 import { getText } from '../i18n/translations';
+import { getHolidaysByDateMap, getHolidaysForMonth } from '../utils/holidays';
+import {
+  formatCompactNetSigned,
+  formatMyanmarLunarFull,
+  getMyanmarLunarDate,
+  getMyanmarLunarFromIso,
+  getMyanmarLunarMonthSpan,
+} from '../utils/myanmarLunar';
 
 const EN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const EN_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -177,6 +184,17 @@ export const CalendarView: React.FC<{
     }
     return map;
   }, [data.transactions]);
+
+  const monthHolidays = useMemo(() => getHolidaysForMonth(year, month), [year, month]);
+  const holidaysByDate = useMemo(() => getHolidaysByDateMap(year, month), [year, month]);
+  const lunarMonthSpan = useMemo(
+    () => getMyanmarLunarMonthSpan(year, month, lang === 'en' ? 'en' : 'my'),
+    [year, month, lang]
+  );
+  const selectedLunarLabel = useMemo(
+    () => formatMyanmarLunarFull(getMyanmarLunarFromIso(selectedDate), lang === 'en' ? 'en' : 'my'),
+    [selectedDate, lang]
+  );
 
   // NEVER expose hidden-note markers while locked
   const hiddenNoteDates = useMemo(() => {
@@ -434,7 +452,7 @@ export const CalendarView: React.FC<{
   const weekdays = lang === 'en' ? EN_WEEKDAYS : MYANMAR_WEEKDAYS_TINY;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 pb-24">
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <h1 className="text-lg font-bold text-[#E8EFF8]">{getText(lang, 'calendarTitle')}</h1>
 
@@ -448,10 +466,10 @@ export const CalendarView: React.FC<{
                   setTappedSeq([]);
                   setSequenceMode((m) => (m === 'setup' ? 'normal' : 'setup'));
                 }}
-                className={`min-h-[38px] px-3 rounded-2xl text-xs font-semibold flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
+                className={`min-h-[44px] px-3 rounded-2xl text-xs font-semibold flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
                   sequenceMode === 'setup'
                     ? 'bg-cyan-400 text-[#061220] border-cyan-400'
-                    : 'bg-[#0F1A2E] text-cyan-200 border-cyan-400/30 hover:bg-cyan-400/10'
+                    : 'bg-[#101C32] text-cyan-200 border-cyan-400/35 hover:bg-cyan-400/10'
                 }`}
               >
                 <MSym name="key" size={15} />
@@ -468,7 +486,7 @@ export const CalendarView: React.FC<{
                   setTappedSeq([]);
                   lockHiddenNotes();
                 }}
-                className="min-h-[38px] px-3 rounded-2xl bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                className="min-h-[44px] px-3 rounded-2xl bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
               >
                 <MSym name="lock_open" size={15} />
                 {lang === 'en' ? `Lock (${hiddenNotesLockCountdown}s)` : `ပိတ်မည် (${hiddenNotesLockCountdown}s)`}
@@ -481,10 +499,10 @@ export const CalendarView: React.FC<{
                 setTappedSeq([]);
                 setSequenceMode((m) => (m === 'setup' ? 'normal' : 'setup'));
               }}
-              className={`min-h-[38px] px-3 rounded-2xl text-xs font-semibold flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] px-3 rounded-2xl text-xs font-semibold flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
                 sequenceMode === 'setup'
                   ? 'bg-cyan-400 text-[#061220] border-cyan-400'
-                  : 'bg-[#0F1A2E] text-[#CBD5E1] border-slate-400/18 hover:border-cyan-400/40'
+                  : 'bg-[#101C32] text-[#CBD5E1] border-[rgba(148,163,184,0.16)] hover:border-cyan-400/40'
               }`}
             >
               <MSym name="key" size={15} />
@@ -523,28 +541,31 @@ export const CalendarView: React.FC<{
       )}
 
       {/* Month Calendar Card */}
-      <section className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 p-3 sm:p-4">
+      <section className="rounded-2xl bg-[#101C32] border border-[rgba(148,163,184,0.16)] p-4">
         <div className="flex items-center justify-between mb-3 px-1">
           <button
             type="button"
             onClick={() => setViewMonth(new Date(year, month - 1, 1))}
             aria-label={lang === 'en' ? 'Previous month' : 'ယခင်လ'}
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-slate-400/10 text-[#CBD5E1]"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-slate-400/10 text-[#CBD5E1]"
           >
             <MSym name="chevron_left" size={20} />
           </button>
-          <div className="text-sm font-semibold text-[#E8EFF8]">{monthLabel}</div>
+          <div className="text-center min-w-0 px-2">
+            <div className="text-sm font-semibold text-[#E8EFF8] leading-relaxed">{monthLabel}</div>
+            <div className="text-xs text-[#9BB0C9] leading-relaxed mt-1.5 truncate">{lunarMonthSpan}</div>
+          </div>
           <button
             type="button"
             onClick={() => setViewMonth(new Date(year, month + 1, 1))}
             aria-label={lang === 'en' ? 'Next month' : 'နောက်လ'}
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-slate-400/10 text-[#CBD5E1]"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-slate-400/10 text-[#CBD5E1]"
           >
             <MSym name="chevron_right" size={20} />
           </button>
         </div>
 
-        <div className="grid grid-cols-7 gap-1 mb-1">
+        <div className="grid grid-cols-7 gap-0.5 sm:gap-1 mb-1">
           {weekdays.map((wd) => (
             <div key={wd} className="text-center text-xs font-medium text-[#CBD5E1] py-1">
               {wd}
@@ -552,23 +573,29 @@ export const CalendarView: React.FC<{
           ))}
         </div>
 
-        <div className="grid grid-cols-7 gap-1">
+        <div className="grid grid-cols-7 gap-0.5 sm:gap-1">
           {cells.map((dayNum, idx) => {
-            if (dayNum === null) return <div key={`empty_${idx}`} className="min-h-[54px]" />;
+            if (dayNum === null) return <div key={`empty_${idx}`} className="min-h-[66px] sm:min-h-[78px]" />;
             const dateStr = toDateStr(new Date(year, month, dayNum));
             const totals = dailyTotals[dateStr];
+            const hasTx = Boolean(totals && (Math.round(totals.inc) > 0 || Math.round(totals.exp) > 0));
+            const netAmount = totals ? Math.round(totals.inc - totals.exp) : 0;
+            const lunar = getMyanmarLunarDate(year, month, dayNum);
             const isSelected = sequenceMode === 'normal' && selectedDate === dateStr;
             const isToday = dateStr === today;
             const hasHidden = hiddenNotesUnlocked && hiddenNoteDates.has(dateStr);
             const hasDueDebt = data.debts.some((d) => !d.settled && d.amount - d.paidAmount > 0 && d.dueDate === dateStr);
             const isDueOverdue = hasDueDebt && dateStr < today;
+            const dayHolidays = holidaysByDate[dateStr];
+            const hasMmHoliday = Boolean(dayHolidays?.some((h) => h.country === 'MM'));
+            const hasJpHoliday = Boolean(dayHolidays?.some((h) => h.country === 'JP'));
 
             return (
               <button
                 key={dateStr}
                 type="button"
                 onClick={() => handleDayTap(dayNum)}
-                className={`min-h-[54px] sm:min-h-[62px] rounded-xl p-1 flex flex-col items-center justify-start transition-colors border min-w-0 overflow-hidden ${
+                className={`min-h-[66px] sm:min-h-[78px] rounded-xl px-0.5 py-1 sm:p-1.5 flex flex-col items-center justify-start gap-0.5 transition-colors border min-w-0 overflow-hidden ${
                   isSelected
                     ? 'bg-cyan-400/15 border-cyan-400/50'
                     : isToday
@@ -576,56 +603,106 @@ export const CalendarView: React.FC<{
                     : 'bg-[#0B1426]/50 border-transparent hover:bg-[#16243D]/70'
                 }`}
               >
-                <span
-                  className={`text-xs font-semibold tabular-nums leading-tight ${
-                    isSelected ? 'text-cyan-200' : isToday ? 'text-[#F1F5F9]' : 'text-[#CBD5E1]'
-                  }`}
-                >
-                  {dayNum}
-                </span>
-                <div className="mt-0.5 w-full space-y-0.5 text-center leading-none">
-                  {totals && Math.round(totals.inc) > 0 ? (
-                    <div className="text-xs text-emerald-400 tabular-nums truncate leading-tight">
-                      +{formatCompactKs(totals.inc)}
-                    </div>
-                  ) : null}
-                  {totals && Math.round(totals.exp) > 0 ? (
-                    <div className="text-xs text-rose-400 tabular-nums truncate leading-tight">
-                      -{formatCompactKs(totals.exp)}
-                    </div>
-                  ) : null}
-                  {hasDueDebt && (
-                    <div className={`text-xs font-semibold leading-none truncate ${isDueOverdue ? 'text-rose-300' : 'text-amber-300'}`}>
-                      {lang === 'en' ? 'Due' : 'အကြွေး'}
-                    </div>
-                  )}
-                  {hasHidden && (
-                    <div className="text-xs text-cyan-300 font-semibold leading-none">
-                      {lang === 'en' ? 'Note' : 'မှတ်စု'}
-                    </div>
+                {/* Line 1: English day number + holiday indicator dots */}
+                <div className="flex items-center justify-center gap-0.5 leading-tight w-full min-w-0">
+                  <span
+                    className={`text-xs font-semibold tabular-nums leading-tight ${
+                      isSelected
+                        ? 'text-cyan-200'
+                        : hasMmHoliday
+                        ? 'text-rose-300'
+                        : hasJpHoliday
+                        ? 'text-amber-300'
+                        : isToday
+                        ? 'text-[#F1F5F9]'
+                        : 'text-[#CBD5E1]'
+                    }`}
+                  >
+                    {dayNum}
+                  </span>
+                  {(hasMmHoliday || hasJpHoliday) && (
+                    <span className="inline-flex items-center gap-0.5 shrink-0" aria-hidden="true">
+                      {hasMmHoliday && <span className="h-1.5 w-1.5 rounded-full bg-rose-400" />}
+                      {hasJpHoliday && <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />}
+                    </span>
                   )}
                 </div>
+
+                {/* Line 2: Short Myanmar lunar date (e.g., ဆန်း 5 / ပြည့်) */}
+                <div
+                  className={`w-full text-center text-xs leading-tight whitespace-nowrap tracking-tight tabular-nums ${
+                    lunar.isFullOrNewMoon ? 'text-amber-200 font-semibold' : 'text-[#94A3B8]'
+                  }`}
+                >
+                  {lang === 'en' ? lunar.shortLabelEn : lunar.shortLabelMy}
+                </div>
+
+                {/* Line 3: Daily net amount (always visible on both desktop and 390px mobile) */}
+                {hasTx ? (
+                  <div
+                    className={`w-full text-center text-xs font-semibold leading-tight whitespace-nowrap tracking-tight tabular-nums ${
+                      netAmount > 0
+                        ? 'text-emerald-400'
+                        : netAmount < 0
+                        ? 'text-rose-400'
+                        : 'text-[#94A3B8]'
+                    }`}
+                  >
+                    {formatCompactNetSigned(netAmount)}
+                  </div>
+                ) : null}
+
+                {/* Below Line 3: Debt badge (and unlocked hidden-note badge) */}
+                {hasDueDebt && (
+                  <div
+                    className={`w-full text-center text-xs font-semibold leading-tight whitespace-nowrap tracking-tight ${
+                      isDueOverdue ? 'text-rose-300' : 'text-amber-300'
+                    }`}
+                  >
+                    {lang === 'en' ? 'Due' : 'အကြွေး'}
+                  </div>
+                )}
+                {hasHidden && (
+                  <div className="w-full text-center text-xs text-cyan-300 font-semibold leading-tight whitespace-nowrap tracking-tight">
+                    {lang === 'en' ? 'Note' : 'မှတ်စု'}
+                  </div>
+                )}
               </button>
             );
           })}
         </div>
+
+        {/* Compact Holiday Dot Legend */}
+        <div className="mt-3 pt-2.5 border-t border-slate-400/10 flex flex-wrap items-center gap-3 px-1 text-xs text-[#9BB0C9]">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full bg-rose-400 shrink-0" />
+            {lang === 'en' ? 'Myanmar Holiday' : 'မြန်မာ ရုံးပိတ်ရက်'}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full bg-amber-400 shrink-0" />
+            {lang === 'en' ? 'Japan Holiday' : 'ဂျပန် ရုံးပိတ်ရက်'}
+          </span>
+        </div>
       </section>
 
       {/* Selected Day Detail */}
-      <section className="rounded-[24px] bg-[#0F1A2E] border border-slate-400/12 overflow-hidden">
+      <section className="rounded-2xl bg-[#101C32] border border-[rgba(148,163,184,0.16)] overflow-hidden">
         <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-400/10">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-[#E8EFF8] truncate">
+            <h2 className="text-sm font-semibold text-[#E8EFF8] leading-relaxed truncate">
               {lang === 'en' ? selectedDate : formatBurmeseDate(selectedDate)}
             </h2>
-            <p className="text-xs text-[#B4C6DC] tabular-nums">
+            <p className="text-xs text-amber-200/90 leading-relaxed mt-0.5 truncate">
+              {selectedLunarLabel}
+            </p>
+            <p className="text-xs text-[#B4C6DC] leading-relaxed tabular-nums mt-0.5">
               {lang === 'en' ? `${selectedDayTx.length} transactions` : `မှတ်တမ်း ${selectedDayTx.length} ခု`}
             </p>
           </div>
           <button
             type="button"
             onClick={() => onAddTxForDate(selectedDate)}
-            className="min-h-[38px] px-3 rounded-xl bg-cyan-400 text-[#061220] text-xs font-semibold flex items-center gap-1 hover:bg-cyan-300 whitespace-nowrap shrink-0"
+            className="min-h-[44px] px-3.5 rounded-xl bg-cyan-400/12 border border-cyan-400/35 text-cyan-200 hover:bg-cyan-400/20 text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
           >
             <MSym name="add" size={16} /> {getText(lang, 'add')}
           </button>
@@ -644,15 +721,73 @@ export const CalendarView: React.FC<{
         )}
       </section>
 
+      {/* Public Holidays for Current Month (Myanmar & Japan) — directly below Selected Day card */}
+      <section className="rounded-2xl bg-[#101C32] border border-[rgba(148,163,184,0.16)] overflow-hidden">
+        <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-400/10">
+          <div className="flex items-center gap-2 min-w-0">
+            <MSym name="event" size={18} className="text-rose-300 shrink-0" />
+            <h2 className="text-sm font-semibold text-[#E8EFF8] truncate">
+              {lang === 'en' ? 'Public Holidays This Month' : 'ဒီလအတွက် ရုံးပိတ်ရက်များ'}
+            </h2>
+          </div>
+          <span className="text-xs text-[#9BB0C9] tabular-nums shrink-0">
+            {lang === 'en' ? `${monthHolidays.length} days` : `${monthHolidays.length} ရက်`}
+          </span>
+        </div>
+
+        {monthHolidays.length === 0 ? (
+          <p className="text-center text-xs text-[#9BB0C9] py-6 px-4">
+            {lang === 'en'
+              ? 'No Myanmar or Japan public holidays recorded for this month.'
+              : 'ဤလအတွက် မြန်မာ သို့မဟုတ် ဂျပန် ရုံးပိတ်ရက် မရှိပါ။'}
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-400/10">
+            {monthHolidays.map((h) => {
+              const isSelectedHoliday = selectedDate === h.date;
+              const isMm = h.country === 'MM';
+              return (
+                <button
+                  key={`${h.country}_${h.date}`}
+                  type="button"
+                  onClick={() => setSelectedDate(h.date)}
+                  className={`w-full min-h-[48px] px-4 py-2.5 flex items-center justify-between gap-3 text-left transition-colors ${
+                    isSelectedHoliday ? 'bg-cyan-400/10' : 'hover:bg-[#16243D]/70'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-xs font-bold shrink-0 border ${
+                        isMm
+                          ? 'bg-rose-500/15 text-rose-200 border-rose-400/35'
+                          : 'bg-amber-500/15 text-amber-200 border-amber-400/35'
+                      }`}
+                    >
+                      {h.country}
+                    </span>
+                    <span className="text-sm text-[#E8EFF8] truncate">
+                      {lang === 'en' ? h.nameEn : h.nameMy}
+                    </span>
+                  </div>
+                  <span className="text-xs text-[#B4C6DC] tabular-nums whitespace-nowrap shrink-0">
+                    {lang === 'en' ? h.date : formatBurmeseDate(h.date)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       {/* Hidden Notes panel — ONLY rendered when secretly unlocked */}
       {hiddenNotesUnlocked && (
-        <section className="rounded-[24px] bg-[#0D2134] border border-cyan-400/35 p-4 space-y-3">
+        <section className="rounded-2xl bg-[#101C32] border border-cyan-400/35 p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <MSym name="verified_user" size={19} className="text-cyan-300 shrink-0" />
               <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-[#E8EFF8] truncate">{getText(lang, 'hiddenNotes')}</h3>
-                <p className="text-xs text-cyan-200/85">
+                <h3 className="text-sm font-semibold text-[#E8EFF8] leading-relaxed truncate">{getText(lang, 'hiddenNotes')}</h3>
+                <p className="text-xs text-cyan-200/85 leading-relaxed">
                   {lang === 'en'
                     ? `Auto re-locks in ${hiddenNotesLockCountdown}s`
                     : `${hiddenNotesLockCountdown} စက္ကန့်အကြာ အလိုအလျောက် ပြန်ပိတ်မည်`}
@@ -662,7 +797,7 @@ export const CalendarView: React.FC<{
             <button
               type="button"
               onClick={openNewHiddenNote}
-              className="min-h-[38px] px-3 rounded-xl bg-cyan-400 text-[#061220] text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
+              className="min-h-[44px] px-3.5 rounded-xl bg-cyan-400/12 border border-cyan-400/35 text-cyan-200 hover:bg-cyan-400/20 text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
             >
               <MSym name="add" size={16} /> {getText(lang, 'add')}
             </button>
@@ -810,7 +945,7 @@ export const CalendarView: React.FC<{
                 <button
                   type="button"
                   onClick={() => photoInputRef.current?.click()}
-                  className="min-h-[40px] px-2 rounded-xl bg-[#16243D] border border-slate-400/15 text-[#E8EFF8] text-xs font-medium flex items-center justify-center gap-1.5 hover:border-cyan-400/40"
+                  className="min-h-[44px] px-2 rounded-xl bg-[#15233E] border border-[rgba(148,163,184,0.16)] text-[#E8EFF8] text-xs font-medium flex items-center justify-center gap-1.5 hover:border-cyan-400/40"
                 >
                   <MSym name="image" size={16} className="text-cyan-300" />
                   {lang === 'en' ? 'Photo' : 'ဓာတ်ပုံ'}
@@ -818,10 +953,10 @@ export const CalendarView: React.FC<{
                 <button
                   type="button"
                   onClick={() => (isRecording ? stopRecording() : handleStartAudioRecord())}
-                  className={`min-h-[40px] px-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 ${
+                  className={`min-h-[44px] px-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 ${
                     isRecording
                       ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
-                      : 'bg-[#16243D] border-slate-400/15 text-[#E8EFF8] hover:border-cyan-400/40'
+                      : 'bg-[#15233E] border-[rgba(148,163,184,0.16)] text-[#E8EFF8] hover:border-cyan-400/40'
                   }`}
                 >
                   <MSym name={isRecording ? 'stop' : 'mic'} size={16} className={isRecording ? 'text-rose-300' : 'text-cyan-300'} />
@@ -830,7 +965,7 @@ export const CalendarView: React.FC<{
                 <button
                   type="button"
                   onClick={() => audioInputRef.current?.click()}
-                  className="min-h-[40px] px-2 rounded-xl bg-[#16243D] border border-slate-400/15 text-[#E8EFF8] text-xs font-medium flex items-center justify-center gap-1.5 hover:border-cyan-400/40"
+                  className="min-h-[44px] px-2 rounded-xl bg-[#15233E] border border-[rgba(148,163,184,0.16)] text-[#E8EFF8] text-xs font-medium flex items-center justify-center gap-1.5 hover:border-cyan-400/40"
                 >
                   <MSym name="upload_file" size={16} className="text-cyan-300" />
                   {lang === 'en' ? 'Audio' : 'အသံဖိုင်'}
@@ -838,7 +973,7 @@ export const CalendarView: React.FC<{
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="min-h-[40px] px-2 rounded-xl bg-[#16243D] border border-slate-400/15 text-[#E8EFF8] text-xs font-medium flex items-center justify-center gap-1.5 hover:border-cyan-400/40"
+                  className="min-h-[44px] px-2 rounded-xl bg-[#15233E] border border-[rgba(148,163,184,0.16)] text-[#E8EFF8] text-xs font-medium flex items-center justify-center gap-1.5 hover:border-cyan-400/40"
                 >
                   <MSym name="attach_file" size={16} className="text-cyan-300" />
                   {lang === 'en' ? 'File' : 'ဖိုင်'}
@@ -887,7 +1022,12 @@ export const CalendarView: React.FC<{
 
       {hiddenNotesUnlocked && lightboxAtt && (
         <div
-          className="fixed inset-0 z-[100] bg-black/85 flex items-center justify-center p-4"
+          className="fixed inset-0 z-[100] flex items-center justify-center p-4 animate-fade-in"
+          style={{
+            backgroundColor: 'var(--bg-overlay, rgba(3, 7, 16, 0.72))',
+            backdropFilter: 'blur(6px)',
+            WebkitBackdropFilter: 'blur(6px)',
+          }}
           onClick={() => setLightboxAtt(null)}
         >
           <div className="relative max-w-full max-h-full space-y-3" onClick={(e) => e.stopPropagation()}>
@@ -896,14 +1036,14 @@ export const CalendarView: React.FC<{
               <button
                 type="button"
                 onClick={() => downloadAttachment(lightboxAtt)}
-                className="min-h-[40px] px-4 rounded-xl bg-cyan-400 text-[#061220] text-xs font-bold flex items-center gap-1.5"
+                className="min-h-[44px] px-4 rounded-xl bg-cyan-400 text-[#061220] text-xs font-bold flex items-center gap-1.5"
               >
                 <MSym name="download" size={16} /> Download
               </button>
               <button
                 type="button"
                 onClick={() => setLightboxAtt(null)}
-                className="min-h-[40px] px-4 rounded-xl bg-slate-800 text-slate-200 text-xs font-semibold"
+                className="min-h-[44px] px-4 rounded-xl bg-[#15233E] border border-[rgba(148,163,184,0.16)] text-slate-200 text-xs font-semibold"
               >
                 {getText(lang, 'close')}
               </button>

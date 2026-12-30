@@ -18,19 +18,21 @@ export interface AppNotificationItem {
 }
 
 export function useAppNotifications(): AppNotificationItem[] {
-  const { data, lang, budgetUsages, dueRecurringRules, walletBalances } = useFinance();
+  const { data, lang, budgetUsages, dueRecurringRules, walletBalances, aiMemory, aiMemoryActive } = useFinance();
 
   return useMemo(() => {
-    const items: AppNotificationItem[] = [];
+    const items: Array<AppNotificationItem & { priority: number }> = [];
     const today = todayDateStr();
     const fmt = (n: number) => formatMoney(n, lang);
+    const rules = aiMemoryActive ? aiMemory.notificationRules : null;
 
-    // 1. Overspent or near-limit budgets (>= 80%)
+    // 1. Overspent (>= 100%) or near-limit budgets (>= 80% respects budgetWarn80 rule)
     for (const b of budgetUsages) {
       if (b.overspent) {
         items.push({
           id: `budget_over_${b.budget.id}`,
           severity: 'danger',
+          priority: 90,
           icon: 'warning',
           title:
             lang === 'en'
@@ -44,10 +46,11 @@ export function useAppNotifications(): AppNotificationItem[] {
           targetTab: 'settings',
           targetSection: 'budgets',
         });
-      } else if (b.percent >= 80 && b.effectiveLimit > 0) {
+      } else if (b.percent >= 80 && b.effectiveLimit > 0 && (!rules || rules.budgetWarn80)) {
         items.push({
           id: `budget_warn_${b.budget.id}`,
           severity: 'warning',
+          priority: 65,
           icon: 'pie_chart',
           title:
             lang === 'en'
@@ -64,28 +67,31 @@ export function useAppNotifications(): AppNotificationItem[] {
       }
     }
 
-    // 2. Due recurring rules
-    for (const r of dueRecurringRules) {
-      const diff = daysBetween(today, r.nextDueDate);
-      items.push({
-        id: `rec_${r.id}`,
-        severity: diff < 0 ? 'danger' : 'warning',
-        icon: 'repeat',
-        title:
-          lang === 'en'
-            ? `Recurring due: ${r.title}`
-            : `ပုံမှန်စာရင်း ရက်ရောက်ပါပြီ: ${r.title}`,
-        message:
-          lang === 'en'
-            ? `${fmt(r.amount)} · Due ${r.nextDueDate}`
-            : `${fmt(r.amount)} · သတ်မှတ်ရက် ${r.nextDueDate}`,
-        actionLabel: lang === 'en' ? 'Open Recurring' : 'ပုံမှန်စာရင်းသို့',
-        targetTab: 'settings',
-        targetSection: 'recurring',
-      });
+    // 2. Due recurring rules (respects recurringBillSoon rule)
+    if (!rules || rules.recurringBillSoon) {
+      for (const r of dueRecurringRules) {
+        const diff = daysBetween(today, r.nextDueDate);
+        items.push({
+          id: `rec_${r.id}`,
+          severity: diff < 0 ? 'danger' : 'warning',
+          priority: diff < 0 ? 85 : 60,
+          icon: 'repeat',
+          title:
+            lang === 'en'
+              ? `Recurring due: ${r.title}`
+              : `ပုံမှန်စာရင်း ရက်ရောက်ပါပြီ: ${r.title}`,
+          message:
+            lang === 'en'
+              ? `${fmt(r.amount)} · Due ${r.nextDueDate}`
+              : `${fmt(r.amount)} · သတ်မှတ်ရက် ${r.nextDueDate}`,
+          actionLabel: lang === 'en' ? 'Open Recurring' : 'ပုံမှန်စာရင်းသို့',
+          targetTab: 'settings',
+          targetSection: 'recurring',
+        });
+      }
     }
 
-    // 3. Due or overdue debts (within 3 days)
+    // 3. Due or overdue debts (within 3 days; respects priorityDebtDue rule)
     for (const d of data.debts) {
       if (d.settled) continue;
       const remain = Math.max(0, d.amount - d.paidAmount);
@@ -93,6 +99,7 @@ export function useAppNotifications(): AppNotificationItem[] {
       const diff = daysBetween(today, d.dueDate);
       if (diff <= 3) {
         const isOverdue = diff < 0;
+        if (rules && !rules.priorityDebtDue && !isOverdue) continue;
         const typeLabel =
           d.type === 'receivable'
             ? lang === 'en'
@@ -115,6 +122,7 @@ export function useAppNotifications(): AppNotificationItem[] {
         items.push({
           id: `debt_${d.id}`,
           severity: isOverdue ? 'danger' : 'warning',
+          priority: rules?.priorityDebtDue ? (isOverdue ? 100 : 88) : isOverdue ? 80 : 50,
           icon: 'account_balance_wallet',
           title: `${typeLabel}: ${d.person} (${dayText})`,
           message:
@@ -135,6 +143,7 @@ export function useAppNotifications(): AppNotificationItem[] {
         items.push({
           id: `wallet_neg_${w.id}`,
           severity: 'warning',
+          priority: 55,
           icon: 'account_balance',
           title:
             lang === 'en'
@@ -150,8 +159,11 @@ export function useAppNotifications(): AppNotificationItem[] {
       }
     }
 
-    return items;
-  }, [data.debts, data.wallets, lang, budgetUsages, dueRecurringRules, walletBalances]);
+    const filtered = rules?.quietMode ? items.filter((it) => it.severity === 'danger') : items;
+    return filtered
+      .sort((a, b) => b.priority - a.priority)
+      .map(({ priority: _p, ...rest }) => rest);
+  }, [data.debts, data.wallets, lang, budgetUsages, dueRecurringRules, walletBalances, aiMemory, aiMemoryActive]);
 }
 
 export const NotificationsSheet: React.FC<{

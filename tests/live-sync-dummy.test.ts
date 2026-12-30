@@ -21,8 +21,15 @@ const memStorage = new Map<string, string>();
   },
 };
 
-import { createEmptyState } from '../src/data/seedData';
-import type { AppDataState, Transaction, AiConflictDecision } from '../src/types';
+import { createEmptyState, dedupeCanonicalWallets } from '../src/data/seedData';
+import { preserveWalletIcon } from '../src/utils/icons';
+import { ALL_ANIMATED_AVATAR_IDS, isValidAnimatedAvatarId, type AppDataState, type Transaction, type AiConflictDecision } from '../src/types';
+import {
+  AVATAR_STORAGE_KEY,
+  readSavedAvatarFromStorage,
+  resolveNewestAvatar,
+  saveAvatarToStorage,
+} from '../src/utils/avatarStorage';
 import {
   buildCloudReplacedState,
   buildConflictSummaryForAi,
@@ -31,7 +38,9 @@ import {
   canAutoApplyAiDecision,
   computeCanonicalContentHash,
   evaluateSyncPlan,
+  fromFinanceWebV1Data,
   getEnvelopeMeta,
+  mergeCollectionsSafe,
   mergeTombstones,
   requestAiConflictDecision,
   SYNC_ENVELOPE_KEY,
@@ -521,6 +530,209 @@ async function runTests() {
         delete (globalThis as Record<string, unknown>).navigator;
       }
     }
+  });
+
+  // Test (ix): Avatar persistence round-trip, all 21 animated IDs, and newest-wins sync conflict resolution
+  await record('(ix) Avatar localStorage round-trip, 21 animated IDs, and newest-wins cloud sync', () => {
+    memStorage.clear();
+
+    // 1. All 21 animated avatar IDs pass validation
+    assert.equal(ALL_ANIMATED_AVATAR_IDS.length, 21);
+    for (const id of ALL_ANIMATED_AVATAR_IDS) {
+      assert.equal(isValidAnimatedAvatarId(id), true, `Expected ${id} to be valid animated avatar ID`);
+    }
+    assert.equal(isValidAnimatedAvatarId('nonexistent_avatar'), false);
+
+    // 2. Immediate save & synchronous read round-trip
+    const localTs = '2026-12-27T12:00:00.000Z';
+    const saved = saveAvatarToStorage({
+      avatarType: 'animated',
+      avatarAnimatedId: 'astronaut',
+      avatarColor: '#F59E0B',
+      avatarUpdatedAt: localTs,
+    });
+    assert.equal(saved.avatarType, 'animated');
+    assert.equal(saved.avatarAnimatedId, 'astronaut');
+    assert.equal(saved.avatarColor, '#F59E0B');
+    assert.equal(saved.avatarUpdatedAt, localTs);
+    assert.ok(memStorage.get(AVATAR_STORAGE_KEY));
+
+    const loaded = readSavedAvatarFromStorage();
+    assert.ok(loaded);
+    assert.equal(loaded!.avatarType, 'animated');
+    assert.equal(loaded!.avatarAnimatedId, 'astronaut');
+    assert.equal(loaded!.avatarColor, '#F59E0B');
+    assert.equal(loaded!.avatarUpdatedAt, localTs);
+
+    // 3. Stale cloud avatar MUST NOT overwrite newer local animated avatar
+    const staleCloud = resolveNewestAvatar(loaded, {
+      avatarType: 'animated',
+      avatarAnimatedId: 'coin',
+      avatarColor: '#22D3EE',
+      avatarUpdatedAt: '2026-12-27T11:00:00.000Z',
+    });
+    assert.equal(staleCloud.winner, 'local');
+    assert.equal(staleCloud.avatar.avatarAnimatedId, 'astronaut');
+    assert.equal(staleCloud.avatar.avatarColor, '#F59E0B');
+
+    // 4. Legacy cloud avatar missing avatarUpdatedAt MUST NOT overwrite explicitly saved local avatar
+    const legacyCloud = resolveNewestAvatar(loaded, {
+      avatarType: 'icon',
+      avatarIcon: 'account_circle',
+      avatarColor: '#22D3EE',
+    });
+    assert.equal(legacyCloud.winner, 'local');
+    assert.equal(legacyCloud.avatar.avatarType, 'animated');
+    assert.equal(legacyCloud.avatar.avatarAnimatedId, 'astronaut');
+
+    // 5. Newer cloud avatar updates local cleanly (preserving local photo if omitted)
+    const newerTs = '2026-12-27T13:30:00.000Z';
+    const newerCloud = resolveNewestAvatar(
+      { ...loaded!, avatarPhotoDataUrl: 'data:image/png;base64,LOCALPHOTO' },
+      {
+        avatarType: 'animated',
+        avatarAnimatedId: 'cat',
+        avatarColor: '#10B981',
+        avatarUpdatedAt: newerTs,
+      }
+    );
+    assert.equal(newerCloud.winner, 'remote');
+    assert.equal(newerCloud.avatar.avatarAnimatedId, 'cat');
+    assert.equal(newerCloud.avatar.avatarColor, '#10B981');
+    assert.equal(newerCloud.avatar.avatarUpdatedAt, newerTs);
+    assert.equal(newerCloud.avatar.avatarPhotoDataUrl, 'data:image/png;base64,LOCALPHOTO');
+
+    // 6. Envelope preserves explicit avatar fields & does NOT force fake 'coin' default when unset
+    const explicitState = createEmptyState();
+    explicitState.settings.avatarType = 'animated';
+    explicitState.settings.avatarAnimatedId = 'astronaut';
+    explicitState.settings.avatarColor = '#F59E0B';
+    explicitState.settings.avatarUpdatedAt = localTs;
+    const explicitEnv = toFinanceWebV1Envelope(explicitState, { rev: 1, mutationId: 'mut_av1' });
+    assert.equal(explicitEnv.data.profile.avatarType, 'animated');
+    assert.equal(explicitEnv.data.profile.avatarAnimatedId, 'astronaut');
+    assert.equal(explicitEnv.data.profile.avatarColor, '#F59E0B');
+    assert.equal(explicitEnv.data.profile.avatarUpdatedAt, localTs);
+
+    const unsetState = createEmptyState();
+    delete unsetState.settings.avatarType;
+    delete unsetState.settings.avatarAnimatedId;
+    delete unsetState.settings.avatarUpdatedAt;
+    const unsetEnv = toFinanceWebV1Envelope(unsetState, { rev: 2, mutationId: 'mut_av2' });
+    assert.equal(unsetEnv.data.profile.avatarAnimatedId, undefined);
+    assert.equal(unsetEnv.data.profile.avatarType, undefined);
+
+    results.push({
+      name: '  ↳ counts',
+      pass: true,
+      detail: `ids=${ALL_ANIMATED_AVATAR_IDS.length}, roundTrip=ok, staleCloudBlocked=true, legacyCloudBlocked=true, newerCloudApplied=true, noFakeDefault=true`,
+    });
+  });
+
+  // Test (x): KPay with icon 'wanim_rocket' survives dedupeCanonicalWallets, reload, push/pull, mergeCollectionsSafe (equal balances), and hash changes
+  await record('(x) KPay wanim_rocket survives dedupeCanonicalWallets, reload, and equal-balance mergeCollectionsSafe', () => {
+    memStorage.clear();
+
+    // 1. preserveWalletIcon keeps animated & space icons verbatim
+    assert.equal(preserveWalletIcon('wanim_rocket'), 'wanim_rocket');
+    assert.equal(preserveWalletIcon('space_rocket'), 'space_rocket');
+    assert.equal(preserveWalletIcon(''), 'account_balance_wallet');
+
+    // 2. dedupeCanonicalWallets preserves explicit wanim_rocket, color, note, updatedAt on w_kpay
+    const newerTs = '2026-12-27T14:00:00.000Z';
+    const olderTs = '2026-12-27T10:00:00.000Z';
+    const kpayState = createEmptyState();
+    kpayState.wallets = kpayState.wallets.map((w) =>
+      w.id === 'w_kpay'
+        ? { ...w, icon: 'wanim_rocket', color: '#F97316', note: 'My rocket KPay', openingBalance: 50000, updatedAt: newerTs }
+        : w
+    );
+    const dedupedSingle = dedupeCanonicalWallets({
+      wallets: kpayState.wallets,
+      transactions: [],
+      recurringRules: [],
+      debts: [],
+      savingsGoals: [],
+    });
+    const kpayAfterSingle = dedupedSingle.wallets.find((w) => w.id === 'w_kpay')!;
+    assert.equal(kpayAfterSingle.icon, 'wanim_rocket');
+    assert.equal(kpayAfterSingle.color, '#F97316');
+    assert.equal(kpayAfterSingle.note, 'My rocket KPay');
+    assert.equal(kpayAfterSingle.updatedAt, newerTs);
+
+    // 3. Duplicate canonical wallet merge keeps newer animated icon over older default
+    const dedupedDup = dedupeCanonicalWallets({
+      wallets: [
+        { id: 'kbzpay', name: 'KBZPay', icon: 'account_balance_wallet', color: '#0EA5E9', openingBalance: 0, createdAt: olderTs, updatedAt: olderTs },
+        { id: 'w_kpay', name: 'KPay', icon: 'wanim_rocket', color: '#F97316', note: 'Rocket', openingBalance: 50000, createdAt: newerTs, updatedAt: newerTs },
+      ],
+      transactions: [],
+      recurringRules: [],
+      debts: [],
+      savingsGoals: [],
+    });
+    const kpayMerged = dedupedDup.wallets.find((w) => w.id === 'w_kpay')!;
+    assert.equal(kpayMerged.icon, 'wanim_rocket');
+    assert.equal(kpayMerged.color, '#F97316');
+
+    // 4. Reload round-trip via localStorage JSON + dedupeCanonicalWallets
+    memStorage.set('ngwe_sayin_finance_data_v1', JSON.stringify(kpayState));
+    const reloaded = JSON.parse(memStorage.get('ngwe_sayin_finance_data_v1')!) as AppDataState;
+    const afterReload = dedupeCanonicalWallets({
+      wallets: reloaded.wallets,
+      transactions: reloaded.transactions,
+      recurringRules: reloaded.recurringRules,
+      debts: reloaded.debts,
+      savingsGoals: reloaded.savingsGoals,
+    });
+    assert.equal(afterReload.wallets.find((w) => w.id === 'w_kpay')!.icon, 'wanim_rocket');
+
+    // 5. Push -> Pull envelope round-trip preserves wanim_rocket and updatedAt
+    const env = toFinanceWebV1Envelope(kpayState, { rev: 1, mutationId: 'mut_w_rocket' });
+    const envKpay = env.data.wallets.find((w) => w.id === 'w_kpay')!;
+    assert.equal(envKpay.icon, 'wanim_rocket');
+    assert.equal(envKpay.color, '#F97316');
+    assert.equal(envKpay.updatedAt, newerTs);
+    const parsedRemote = fromFinanceWebV1Data(env.data as unknown as Record<string, unknown>, createEmptyState());
+    assert.equal(parsedRemote.wallets.find((w) => w.id === 'w_kpay')!.icon, 'wanim_rocket');
+    assert.equal(parsedRemote.wallets.find((w) => w.id === 'w_kpay')!.updatedAt, newerTs);
+
+    // 6. mergeCollectionsSafe when localRealBal === remoteRealBal:
+    //    (a) older local default KPay receives newer remote wanim_rocket
+    const olderLocal = createEmptyState();
+    olderLocal.wallets = olderLocal.wallets.map((w) =>
+      w.id === 'w_kpay' ? { ...w, icon: 'account_balance_wallet', openingBalance: 50000, updatedAt: olderTs } : w
+    );
+    const mergeIn = mergeCollectionsSafe(olderLocal, env.data as unknown as Record<string, unknown>);
+    assert.equal(mergeIn.mergedPartial.wallets!.find((w) => w.id === 'w_kpay')!.icon, 'wanim_rocket');
+    assert.equal(mergeIn.mergedPartial.wallets!.find((w) => w.id === 'w_kpay')!.color, '#F97316');
+    assert.ok(mergeIn.pulledCount >= 1);
+
+    //    (b) newer local wanim_rocket is NOT overwritten by older remote default KPay
+    const olderRemoteState = createEmptyState();
+    olderRemoteState.wallets = olderRemoteState.wallets.map((w) =>
+      w.id === 'w_kpay' ? { ...w, icon: 'account_balance_wallet', openingBalance: 50000, updatedAt: olderTs } : w
+    );
+    const olderRemoteEnv = toFinanceWebV1Envelope(olderRemoteState, { rev: 1, mutationId: 'mut_w_old' });
+    const mergeKeepLocal = mergeCollectionsSafe(kpayState, olderRemoteEnv.data as unknown as Record<string, unknown>);
+    assert.equal(mergeKeepLocal.mergedPartial.wallets!.find((w) => w.id === 'w_kpay')!.icon, 'wanim_rocket');
+
+    // 7. computeCanonicalContentHash changes on icon-only and avatar-only edits
+    const hashBase = computeCanonicalContentHash(olderLocal);
+    const hashWalletIcon = computeCanonicalContentHash(kpayState);
+    assert.notEqual(hashBase, hashWalletIcon, 'Hash MUST change when only wallet.icon/color/updatedAt changes');
+
+    const avatarChanged = cloneState(olderLocal);
+    avatarChanged.settings.avatarType = 'animated';
+    avatarChanged.settings.avatarAnimatedId = 'neon_smile';
+    avatarChanged.settings.avatarUpdatedAt = newerTs;
+    assert.notEqual(hashBase, computeCanonicalContentHash(avatarChanged), 'Hash MUST change when only profile avatar changes');
+
+    results.push({
+      name: '  ↳ counts',
+      pass: true,
+      detail: 'kpay=wanim_rocket preserved across dedupe/reload/envelope/equalBalMerge, iconHashDiff=true, avatarHashDiff=true',
+    });
   });
 
   const failed = results.filter((r) => !r.pass);
