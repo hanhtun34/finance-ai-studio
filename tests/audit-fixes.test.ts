@@ -355,8 +355,8 @@ async function run() {
 
     const mainSrc = fs.readFileSync('src/main.tsx', 'utf8');
     const swSrc = fs.readFileSync('public/sw.js', 'utf8');
-    assert.match(mainSrc, /ngwe-sayin-finance-v34/);
-    assert.match(swSrc, /ngwe-sayin-finance-v34/);
+    assert.match(mainSrc, /ngwe-sayin-finance-v35/);
+    assert.match(swSrc, /ngwe-sayin-finance-v35/);
   });
 
   console.log(`\nALL ${passed} AUDIT FIX TESTS PASSED`);

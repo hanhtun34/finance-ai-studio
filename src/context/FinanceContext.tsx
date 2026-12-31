@@ -110,6 +110,7 @@ import {
   buildMergedResolutionState,
   canAutoApplyAiDecision,
   canPerformAuthenticatedSync,
+  checkAndPullIfChanged,
   classifySyncError,
   computeCanonicalContentHash,
   evaluateSyncPlan,
@@ -120,18 +121,25 @@ import {
   getSupabaseConfigStatus,
   isLocalMutationId,
   loadSupabaseSession,
+  loadSyncMeta,
   makeMutationId,
   mergeTombstones,
   pushFinanceWebV1,
   requestAiConflictDecision,
   SAME_BROWSER_SYNC_CHANNEL,
   saveSyncMeta,
+  shouldCheckOnFocus,
+  shouldIgnoreRealtimeEvent,
+  shouldSkipUnchangedPush,
   SupabaseRealtimeClient,
   supabaseLogout,
   supabaseSignAuth,
   SupabaseSyncRow,
+  SYNC_POLL_INTERVAL_MS,
+  SYNC_PUSH_DEBOUNCE_MS,
   toFinanceWebV1Envelope,
   tombstoneKey,
+  touchSyncMetaCheckedAt,
 } from '../utils/supabaseSync';
 
 const STORAGE_KEY = 'ngwe_sayin_finance_data_v1';
@@ -148,6 +156,7 @@ const EMPTY_SYNC_DIAGNOSTICS: SyncDiagnostics = {
   lastErrorMessage: null,
   parseWarnings: [],
   updatedAt: null,
+  lastCheckedAt: null,
   mode: 'idle',
   realtimeStatus: 'disconnected',
   lastRevision: 0,
@@ -609,6 +618,12 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const pushRetryCountRef = useRef(0);
   const pushRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNetworkFailureAtRef = useRef(0);
+  const lastLightCheckAtRef = useRef<number>((() => {
+    const saved = loadSyncMeta()?.lastCheckedAt;
+    const ms = saved ? Date.parse(saved) : 0;
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  })());
+  const pendingPushAfterFlightRef = useRef(false);
   const syncNowRef = useRef<((opts?: { silent?: boolean; sessionOverride?: AuthSession }) => Promise<void>) | null>(null);
   // Unified AI Memory (lazy synchronous load + isHydrated save guard; never cleared on logout)
   const [aiMemory, setAiMemory] = useState<AiMemoryRecord>(() => readAiMemoryFromStorage());
@@ -2989,13 +3004,14 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [pendingSyncConflict, showSnackbar, tr]);
 
-  const notifyRemoteBroadcast = useCallback((info: { rev?: number; mutationId?: string }) => {
+  const notifyRemoteBroadcast = useCallback((info: { rev?: number; mutationId?: string; hash?: string }) => {
     const devId = getDeviceId();
     const devName = getDeviceName(devId);
     try {
       realtimeClientRef.current?.broadcastSyncUpdated({
         rev: info.rev ?? 0,
         mutationId: info.mutationId ?? '',
+        hash: info.hash,
       });
     } catch {
       // ignore broadcast errors
@@ -3006,6 +3022,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         deviceId: devId,
         deviceName: devName,
         rev: info.rev,
+        hash: info.hash,
         mutationId: info.mutationId,
         at: Date.now(),
       });
@@ -3209,7 +3226,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         updatedAt: new Date().toISOString(),
       }));
 
-      notifyRemoteBroadcast({ rev: pushRes.rev, mutationId: pushRes.mutationId });
+      notifyRemoteBroadcast({ rev: pushRes.rev, mutationId: pushRes.mutationId, hash: pushRes.hash });
 
       const successToast =
         choice === 'merge'
@@ -3359,10 +3376,11 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (
       sessionOverride?: AuthSession,
       triggerOverride?: SyncConflictTrigger,
-      opts?: { silent?: boolean; pushPendingAfter?: boolean }
+      opts?: { silent?: boolean; pushPendingAfter?: boolean; lightCheckFirst?: boolean; forceFull?: boolean }
     ): Promise<{ ok: boolean; error?: string; conflictCount?: number; pulledCount?: number }> => {
       const silent = Boolean(opts?.silent);
       const pushPendingAfter = Boolean(opts?.pushPendingAfter);
+      const lightCheckFirst = opts?.forceFull ? false : opts?.lightCheckFirst !== false;
       const session = sessionOverride || authSession;
       const trigger: SyncConflictTrigger = triggerOverride || 'pull';
       const actionTag: SyncDiagnostics['lastAction'] =
@@ -3435,7 +3453,51 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setSyncError(null);
       }
       try {
-        const row = await fetchSupabaseSyncRow(session, (next) => setAuthSession(next));
+        let row: SupabaseSyncRow | null = null;
+        if (lightCheckFirst) {
+          const checkRes = await checkAndPullIfChanged({
+            session,
+            onSessionUpdate: (next) => setAuthSession(next),
+            baseline: loadSyncMeta(session.user.id),
+          });
+          const checkedAtIso = new Date().toISOString();
+          lastLightCheckAtRef.current = Date.now();
+          lastNetworkFailureAtRef.current = 0;
+          setIsOnline(true);
+          touchSyncMetaCheckedAt(session.user.id, checkedAtIso);
+
+          if (checkRes.action === 'unchanged') {
+            setSyncStatus(idleLiveStatus());
+            setSyncError(null);
+            setSyncDiagnostics((prev) => ({
+              ...prev,
+              lastAction: actionTag,
+              lastPulledCount: 0,
+              lastErrorReason: null,
+              lastErrorMessage: null,
+              lastRevision: checkRes.meta.rev ?? prev.lastRevision,
+              lastCheckedAt: checkedAtIso,
+              updatedAt: checkedAtIso,
+            }));
+            if (!silent) {
+              showSnackbar(
+                tr('Cloud တွင် အပြောင်းအလဲ မရှိသေးပါ။', 'No changes in cloud (light check only).'),
+                'success'
+              );
+            }
+            return { ok: true, conflictCount: 0, pulledCount: 0 };
+          }
+          if (checkRes.action === 'not_found') {
+            row = null;
+          } else {
+            row = checkRes.row;
+          }
+        } else {
+          row = await fetchSupabaseSyncRow(session, (next) => setAuthSession(next));
+          const checkedAtIso = new Date().toISOString();
+          lastLightCheckAtRef.current = Date.now();
+          touchSyncMetaCheckedAt(session.user.id, checkedAtIso);
+        }
         lastNetworkFailureAtRef.current = 0;
         setIsOnline(true);
         const remoteMeta = getEnvelopeMeta(row);
@@ -3483,7 +3545,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
               lastRevision: result.rev,
               updatedAt: new Date().toISOString(),
             }));
-            notifyRemoteBroadcast({ rev: result.rev, mutationId: result.mutationId });
+            notifyRemoteBroadcast({ rev: result.rev, mutationId: result.mutationId, hash: result.hash });
             if (!silent) {
               showSnackbar(
                 tr(
@@ -3923,7 +3985,12 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     }
 
-    if (syncInFlightRef.current) return;
+    if (syncInFlightRef.current) {
+      if (dataRef.current.syncQueue.length > 0) {
+        pendingPushAfterFlightRef.current = true;
+      }
+      return;
+    }
     syncInFlightRef.current = true;
     const snapshotQueueIds = new Set(dataRef.current.syncQueue.map((q) => q.id));
     if (!silent) {
@@ -3931,7 +3998,84 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setSyncError(null);
     }
     try {
-      const latestRow = await fetchSupabaseSyncRow(activeSession, (next) => setAuthSession(next));
+      const localBaseline = loadSyncMeta(activeSession.user.id);
+      const localCleanState = stripDemoFromState(dataRef.current).next;
+      const localContentHash = computeCanonicalContentHash(localCleanState);
+
+      // Skip push entirely when canonical content hash matches the last successfully pushed hash
+      let latestRow: SupabaseSyncRow | null = null;
+      let rowResolved = false;
+      if (
+        !pendingSyncConflict &&
+        localBaseline?.contentHash &&
+        shouldSkipUnchangedPush(localContentHash, localBaseline.contentHash)
+      ) {
+        if (dataRef.current.syncQueue.length > 0) {
+          const checkedAtIso = new Date().toISOString();
+          setData((prev) => ({
+            ...prev,
+            syncQueue: ackSyncedQueueItems(prev.syncQueue, snapshotQueueIds),
+          }));
+          touchSyncMetaCheckedAt(activeSession.user.id, checkedAtIso);
+          setSyncStatus(idleLiveStatus());
+          setSyncError(null);
+          setSyncDiagnostics((prev) => ({
+            ...prev,
+            lastPushedCount: 0,
+            lastAction: 'sync',
+            lastCheckedAt: checkedAtIso,
+            updatedAt: checkedAtIso,
+          }));
+          if (!silent) {
+            showSnackbar(
+              tr('ပြောင်းလဲမှု အသစ်မရှိသဖြင့် Push ကျော်လိုက်ပါသည်။', 'No content changes — skipped redundant push.'),
+              'success'
+            );
+          }
+          return;
+        }
+
+        // Manual Sync with no pending local changes: light check first, only pull if remote changed
+        const checkRes = await checkAndPullIfChanged({
+          session: activeSession,
+          onSessionUpdate: (next) => setAuthSession(next),
+          baseline: localBaseline,
+        });
+        const checkedAtIso = new Date().toISOString();
+        lastLightCheckAtRef.current = Date.now();
+        touchSyncMetaCheckedAt(activeSession.user.id, checkedAtIso);
+        if (checkRes.action === 'unchanged') {
+          setSyncStatus(idleLiveStatus());
+          setSyncError(null);
+          setSyncDiagnostics((prev) => ({
+            ...prev,
+            lastPulledCount: 0,
+            lastPushedCount: 0,
+            lastAction: 'sync',
+            lastErrorReason: null,
+            lastErrorMessage: null,
+            lastRevision: checkRes.meta.rev ?? prev.lastRevision,
+            lastCheckedAt: checkedAtIso,
+            updatedAt: checkedAtIso,
+          }));
+          if (!silent) {
+            showSnackbar(
+              tr('Cloud နှင့် ဒေတာ တူညီနေပြီးသားပါ။', 'Already up to date (light check only).'),
+              'success'
+            );
+          }
+          return;
+        }
+        latestRow = checkRes.action === 'pulled' ? checkRes.row : null;
+        rowResolved = true;
+      }
+
+      if (!rowResolved) {
+        latestRow = await fetchSupabaseSyncRow(activeSession, (next) => setAuthSession(next));
+        const checkedAtIso = new Date().toISOString();
+        lastLightCheckAtRef.current = Date.now();
+        touchSyncMetaCheckedAt(activeSession.user.id, checkedAtIso);
+      }
       lastNetworkFailureAtRef.current = 0;
       setIsOnline(true);
       const latestMeta = getEnvelopeMeta(latestRow);
@@ -4125,7 +4269,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         lastRevision: result.rev,
         updatedAt: new Date().toISOString(),
       }));
-      notifyRemoteBroadcast({ rev: result.rev, mutationId: result.mutationId });
+      notifyRemoteBroadcast({ rev: result.rev, mutationId: result.mutationId, hash: result.hash });
       if (!silent && !result.skippedUnchanged) {
         showSnackbar(
           tr(
@@ -4161,7 +4305,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             clearPushRetry();
             setSyncStatus(idleLiveStatus());
             setSyncDiagnostics((prev) => ({ ...prev, lastRevision: retryRes.rev, lastPushedCount: retryRes.pushedCount, updatedAt: new Date().toISOString() }));
-            notifyRemoteBroadcast({ rev: retryRes.rev, mutationId: retryRes.mutationId });
+            notifyRemoteBroadcast({ rev: retryRes.rev, mutationId: retryRes.mutationId, hash: retryRes.hash });
             return;
           }
         } catch {
@@ -4188,8 +4332,19 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!silent) showSnackbar(classified.message, 'error');
     } finally {
       syncInFlightRef.current = false;
+      if (pendingPushAfterFlightRef.current) {
+        pendingPushAfterFlightRef.current = false;
+        if (lastDebouncedPushTimerRef.current) {
+          clearTimeout(lastDebouncedPushTimerRef.current);
+        }
+        lastDebouncedPushTimerRef.current = setTimeout(() => {
+          if (!syncInFlightRef.current && dataRef.current.syncQueue.length > 0) {
+            void syncNowRef.current?.({ silent: true });
+          }
+        }, SYNC_PUSH_DEBOUNCE_MS);
+      }
     }
-  }, [authSession, clearPushRetry, idleLiveStatus, lang, notifyRemoteBroadcast, runOversightCheck, schedulePushRetry, showSnackbar, tr, triggerConflictDialog]);
+  }, [authSession, clearPushRetry, idleLiveStatus, lang, notifyRemoteBroadcast, pendingSyncConflict, runOversightCheck, schedulePushRetry, showSnackbar, tr, triggerConflictDialog]);
 
   useEffect(() => {
     syncNowRef.current = syncNow;
@@ -4394,13 +4549,17 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         });
       },
       onRemoteChange: (payload) => {
-        if (payload.deviceId && payload.deviceId === devId) return;
-        if (payload.mutationId && isLocalMutationId(payload.mutationId)) return;
+        const baseline = loadSyncMeta(authSession.user.id);
+        if (shouldIgnoreRealtimeEvent(payload, devId, baseline)) return;
+        const confirmedNewFromEvent = Boolean(payload.hash || typeof payload.rev === 'number');
         if (lastRealtimePullTimerRef.current) clearTimeout(lastRealtimePullTimerRef.current);
         lastRealtimePullTimerRef.current = setTimeout(() => {
           if (pendingSyncConflict || syncInFlightRef.current) return;
-          void pullCloudBackup(authSession, 'realtime', { silent: true });
-        }, 250);
+          void pullCloudBackup(authSession, 'realtime', {
+            silent: true,
+            ...(confirmedNewFromEvent ? { forceFull: true } : { lightCheckFirst: true }),
+          });
+        }, 300);
       },
       onPresenceChange: (devices) => {
         setSyncDiagnostics((prev) => ({
@@ -4426,60 +4585,91 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authSession?.user.id, authSession?.access_token]);
 
-  // --- FALLBACK POLLING (every 8s while visible; re-attempts every 20s after network error) + FOCUS / VISIBILITY / ONLINE RESYNC ---
+  // --- FALLBACK POLLING (60s light check only while visible) + FOCUS / VISIBILITY / ONLINE (stale >60s light check only) ---
   useEffect(() => {
     if (!canPerformAuthenticatedSync(authSession)) return;
 
-    const triggerSilentSync = (reason: SyncConflictTrigger, force = false) => {
+    const triggerLightPoll = (reason: SyncConflictTrigger, isReconnect = false) => {
       if (syncInFlightRef.current || pendingSyncConflict) return;
-      // After a real network failure, back off automatic background polls to every 20s
-      // while allowing focus/visibility/online events to retry immediately.
-      if (!force && lastNetworkFailureAtRef.current > 0 && Date.now() - lastNetworkFailureAtRef.current < 20000) {
+      // On reconnect with queued offline edits, always flush pending queue
+      if (isReconnect && dataRef.current.syncQueue.length > 0) {
+        void syncNow({ silent: true });
+        return;
+      }
+      // Back off automatic background polls at least 60s after a real network failure
+      if (
+        !isReconnect &&
+        lastNetworkFailureAtRef.current > 0 &&
+        Date.now() - lastNetworkFailureAtRef.current < SYNC_POLL_INTERVAL_MS
+      ) {
         return;
       }
       if (dataRef.current.syncQueue.length > 0) {
         void syncNow({ silent: true });
       } else {
-        void pullCloudBackup(authSession, reason, { silent: true, pushPendingAfter: true });
+        void pullCloudBackup(authSession, reason, {
+          silent: true,
+          lightCheckFirst: true,
+          pushPendingAfter: false,
+        });
       }
     };
 
     const pollTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        triggerSilentSync('poll');
+        triggerLightPoll('poll');
       }
-    }, 8000);
+    }, SYNC_POLL_INTERVAL_MS);
 
-    const onFocus = () => triggerSilentSync('poll', true);
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') triggerSilentSync('poll', true);
+    const onFocusOrVisible = () => {
+      if (!shouldCheckOnFocus(lastLightCheckAtRef.current)) return;
+      triggerLightPoll('poll');
     };
-    const onOnline = () => triggerSilentSync('poll', true);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') onFocusOrVisible();
+    };
+    const onOnline = () => {
+      if (dataRef.current.syncQueue.length > 0) {
+        triggerLightPoll('poll', true);
+        return;
+      }
+      if (!shouldCheckOnFocus(lastLightCheckAtRef.current)) return;
+      triggerLightPoll('poll', true);
+    };
 
-    window.addEventListener('focus', onFocus);
+    window.addEventListener('focus', onFocusOrVisible);
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('online', onOnline);
     return () => {
       window.clearInterval(pollTimer);
-      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('online', onOnline);
     };
   }, [authSession, pendingSyncConflict, pullCloudBackup, syncNow]);
 
-  // --- DEBOUNCED AUTO-PUSH (1.2s) ---
+  // --- DEBOUNCED AUTO-PUSH (3s coalesce, latest state only, single in-flight) ---
   useEffect(() => {
     if (!canPerformAuthenticatedSync(authSession) || pendingSyncConflict || isApplyingRemoteRef.current) return;
     if (data.syncQueue.length === 0) return;
+
+    if (syncInFlightRef.current) {
+      pendingPushAfterFlightRef.current = true;
+      return;
+    }
 
     if (lastDebouncedPushTimerRef.current) {
       clearTimeout(lastDebouncedPushTimerRef.current);
     }
     lastDebouncedPushTimerRef.current = setTimeout(() => {
-      if (!syncInFlightRef.current && dataRef.current.syncQueue.length > 0) {
+      if (syncInFlightRef.current) {
+        pendingPushAfterFlightRef.current = true;
+        return;
+      }
+      if (dataRef.current.syncQueue.length > 0) {
         void syncNow({ silent: true });
       }
-    }, 1200);
+    }, SYNC_PUSH_DEBOUNCE_MS);
 
     return () => {
       if (lastDebouncedPushTimerRef.current) {
@@ -4497,11 +4687,18 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         bc = new BroadcastChannel(SAME_BROWSER_SYNC_CHANNEL);
         broadcastChannelRef.current = bc;
         bc.onmessage = (ev) => {
-          const msg = ev.data as { type?: string; deviceId?: string; mutationId?: string } | null;
+          const msg = ev.data as {
+            type?: string;
+            deviceId?: string;
+            mutationId?: string;
+            rev?: number;
+            hash?: string;
+          } | null;
           if (!msg || msg.type !== 'ngwe_sync_updated') return;
-          if (msg.mutationId && isLocalMutationId(msg.mutationId)) return;
+          const baseline = loadSyncMeta(authSession?.user.id);
+          if (shouldIgnoreRealtimeEvent({ source: 'broadcast', rev: msg.rev, hash: msg.hash, deviceId: msg.deviceId, mutationId: msg.mutationId }, devId, baseline)) return;
           if (authSession && !syncInFlightRef.current && !pendingSyncConflict) {
-            void pullCloudBackup(authSession, 'realtime', { silent: true });
+            void pullCloudBackup(authSession, 'realtime', { silent: true, lightCheckFirst: true });
           }
         };
       } catch {

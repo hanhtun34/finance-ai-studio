@@ -610,6 +610,7 @@ export interface SyncDiagnostics {
   lastErrorMessage: string | null;
   parseWarnings: string[];
   updatedAt: string | null;
+  lastCheckedAt?: string | null;
   mode?: 'realtime' | 'polling' | 'offline' | 'idle';
   realtimeStatus?: 'connected' | 'connecting' | 'disconnected' | 'unavailable';
   lastRevision?: number;

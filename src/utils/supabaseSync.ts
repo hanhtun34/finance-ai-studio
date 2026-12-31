@@ -338,6 +338,7 @@ export interface SyncBaselineMeta {
   contentHash?: string;
   savedAt?: string;
   rev?: number;
+  lastCheckedAt?: string;
 }
 
 export function loadSyncMeta(userId?: string): SyncBaselineMeta | null {
@@ -358,7 +359,8 @@ export function saveSyncMeta(
   hash: string,
   contentHash?: string,
   savedAt?: string,
-  rev?: number
+  rev?: number,
+  lastCheckedAt?: string
 ): void {
   try {
     const payload: SyncBaselineMeta = {
@@ -367,8 +369,22 @@ export function saveSyncMeta(
       ...(contentHash ? { contentHash } : {}),
       ...(savedAt ? { savedAt } : {}),
       ...(typeof rev === 'number' && Number.isFinite(rev) ? { rev } : {}),
+      ...(lastCheckedAt ? { lastCheckedAt } : {}),
     };
     localStorage.setItem(SB_META_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore
+  }
+}
+
+export function touchSyncMetaCheckedAt(userId: string, checkedAtIso: string): void {
+  try {
+    const existing = loadSyncMeta(userId);
+    if (!existing) return;
+    localStorage.setItem(
+      SB_META_KEY,
+      JSON.stringify({ ...existing, lastCheckedAt: checkedAtIso })
+    );
   } catch {
     // ignore
   }
@@ -1186,6 +1202,310 @@ function parseRowDataObject(data: SupabaseSyncRow['data'] | undefined): Record<s
     return { ...data };
   }
   return {};
+}
+
+export const SYNC_POLL_INTERVAL_MS = 60_000;
+export const SYNC_FOCUS_STALE_MS = 60_000;
+export const SYNC_PUSH_DEBOUNCE_MS = 3_000;
+export const LIGHT_CHECK_SELECT =
+  `updated_at,rev:data->${SYNC_ENVELOPE_KEY}->>rev,hash:data->${SYNC_ENVELOPE_KEY}->>hash,mutationId:data->${SYNC_ENVELOPE_KEY}->>mutationId,deviceId:data->${SYNC_ENVELOPE_KEY}->>deviceId,savedAt:data->${SYNC_ENVELOPE_KEY}->>savedAt`;
+export const LIGHT_CHECK_FALLBACK_SELECT = 'updated_at';
+
+export interface RemoteLightMeta {
+  exists: boolean;
+  rev: number | null;
+  hash: string | null;
+  updatedAt: string | null;
+  savedAt: string | null;
+  mutationId: string | null;
+  deviceId: string | null;
+  selectUsed: string;
+  fallbackFull?: boolean;
+}
+
+export function parseLightMetaRow(
+  row: Record<string, unknown> | null | undefined,
+  selectUsed: string = LIGHT_CHECK_SELECT
+): RemoteLightMeta {
+  if (!row || typeof row !== 'object') {
+    return {
+      exists: false,
+      rev: null,
+      hash: null,
+      updatedAt: null,
+      savedAt: null,
+      mutationId: null,
+      deviceId: null,
+      selectUsed,
+    };
+  }
+  const rawRev = row.rev;
+  const parsedRev =
+    rawRev !== null && rawRev !== undefined && rawRev !== '' && Number.isFinite(Number(rawRev))
+      ? Math.max(0, Math.round(Number(rawRev)))
+      : null;
+  const strOrNull = (val: unknown): string | null =>
+    typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
+  return {
+    exists: true,
+    rev: parsedRev,
+    hash: strOrNull(row.hash),
+    updatedAt: strOrNull(row.updated_at),
+    savedAt: strOrNull(row.savedAt) ?? strOrNull(row.updated_at),
+    mutationId: strOrNull(row.mutationId),
+    deviceId: strOrNull(row.deviceId),
+    selectUsed,
+  };
+}
+
+export function hasRemoteChanged(
+  remote: RemoteLightMeta,
+  baseline: { rev?: number | null; hash?: string | null; savedAt?: string | null } | null | undefined
+): boolean {
+  if (remote.fallbackFull) return true;
+  if (!remote.exists) return false;
+  // No local baseline yet (e.g., first login/boot) -> do one full pull
+  if (!baseline || (!baseline.hash && baseline.rev == null && !baseline.savedAt)) return true;
+
+  if (remote.hash && baseline.hash) {
+    if (remote.hash !== baseline.hash) return true;
+    if (remote.rev != null && baseline.rev != null && remote.rev > baseline.rev) return true;
+    return false;
+  }
+  if (remote.rev != null && baseline.rev != null) {
+    return remote.rev !== baseline.rev;
+  }
+  if (remote.updatedAt && baseline.savedAt) {
+    const remoteMs = Date.parse(remote.updatedAt);
+    const baseMs = Date.parse(baseline.savedAt);
+    if (Number.isFinite(remoteMs) && Number.isFinite(baseMs)) {
+      return remoteMs !== baseMs;
+    }
+    return remote.updatedAt !== baseline.savedAt;
+  }
+  return true;
+}
+
+export function shouldCheckOnFocus(
+  lastLightCheckAtMs: number,
+  nowMs: number = Date.now(),
+  staleMs: number = SYNC_FOCUS_STALE_MS
+): boolean {
+  if (!lastLightCheckAtMs || !Number.isFinite(lastLightCheckAtMs) || lastLightCheckAtMs <= 0) {
+    return true;
+  }
+  return nowMs - lastLightCheckAtMs >= staleMs;
+}
+
+export function shouldSkipUnchangedPush(
+  localContentHash: string,
+  lastPushedContentHash: string | null | undefined
+): boolean {
+  return Boolean(localContentHash && lastPushedContentHash && localContentHash === lastPushedContentHash);
+}
+
+export function shouldIgnoreRealtimeEvent(
+  payload: {
+    source: 'postgres_changes' | 'broadcast';
+    rev?: number;
+    hash?: string;
+    deviceId?: string;
+    mutationId?: string;
+  },
+  selfDeviceId: string,
+  baseline: { rev?: number | null; hash?: string | null } | null | undefined
+): boolean {
+  if (payload.deviceId && selfDeviceId && payload.deviceId === selfDeviceId) return true;
+  if (payload.mutationId && isLocalMutationId(payload.mutationId)) return true;
+  if (payload.hash && baseline?.hash && payload.hash === baseline.hash) return true;
+  if (
+    !payload.hash &&
+    typeof payload.rev === 'number' &&
+    typeof baseline?.rev === 'number' &&
+    payload.rev <= baseline.rev
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function extractPostgresChangesMeta(payload: Record<string, unknown> | undefined): {
+  rev?: number;
+  hash?: string;
+  deviceId?: string;
+  mutationId?: string;
+  updatedAt?: string;
+} {
+  if (!payload || typeof payload !== 'object') return {};
+  const dataWrap =
+    payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+      ? (payload.data as Record<string, unknown>)
+      : payload;
+  const record =
+    dataWrap.record && typeof dataWrap.record === 'object' && !Array.isArray(dataWrap.record)
+      ? (dataWrap.record as Record<string, unknown>)
+      : null;
+  if (!record) return {};
+  const updatedAt = typeof record.updated_at === 'string' ? record.updated_at : undefined;
+  const rowData = parseRowDataObject(record.data as SupabaseSyncRow['data']);
+  let slot: unknown = rowData[SYNC_ENVELOPE_KEY] ?? null;
+  if (typeof slot === 'string') {
+    try {
+      slot = JSON.parse(slot);
+    } catch {
+      slot = null;
+    }
+  }
+  if (!slot || typeof slot !== 'object' || Array.isArray(slot)) {
+    return updatedAt ? { updatedAt } : {};
+  }
+  const env = slot as Record<string, unknown>;
+  return {
+    rev: Number.isFinite(Number(env.rev)) ? Math.max(0, Math.round(Number(env.rev))) : undefined,
+    hash: typeof env.hash === 'string' && env.hash ? env.hash : undefined,
+    deviceId: typeof env.deviceId === 'string' && env.deviceId ? env.deviceId : undefined,
+    mutationId: typeof env.mutationId === 'string' && env.mutationId ? env.mutationId : undefined,
+    updatedAt,
+  };
+}
+
+export async function fetchSupabaseLightMeta(
+  session: AuthSession,
+  onSessionUpdate: (s: AuthSession) => void
+): Promise<RemoteLightMeta> {
+  if (!canPerformAuthenticatedSync(session)) {
+    const authErr = new Error(
+      'Authenticated session and Supabase configuration are required to check cloud metadata.'
+    ) as Error & { code?: string };
+    authErr.code = 'SYNC_AUTH_REQUIRED';
+    throw authErr;
+  }
+  const userFilter = `${SYNC_ROW_KEY}=eq.${encodeURIComponent(session.user.id)}&order=updated_at.desc.nullslast&limit=1`;
+  try {
+    const rows = (await sbFetchWithRefresh(
+      `/rest/v1/${SYNC_TABLE}?select=${encodeURIComponent(LIGHT_CHECK_SELECT)}&${userFilter}`,
+      session,
+      onSessionUpdate
+    )) as Array<Record<string, unknown>> | null;
+    if (!rows || rows.length === 0) return parseLightMetaRow(null, LIGHT_CHECK_SELECT);
+    return parseLightMetaRow(rows[0], LIGHT_CHECK_SELECT);
+  } catch (err) {
+    const status = (err as { status?: number } | null)?.status;
+    if (status === 400) {
+      // Safe tiny fallback: select only updated_at column if JSON-path syntax is rejected by PostgREST
+      try {
+        const rows = (await sbFetchWithRefresh(
+          `/rest/v1/${SYNC_TABLE}?select=${encodeURIComponent(LIGHT_CHECK_FALLBACK_SELECT)}&${userFilter}`,
+          session,
+          onSessionUpdate
+        )) as Array<Record<string, unknown>> | null;
+        if (!rows || rows.length === 0) return parseLightMetaRow(null, LIGHT_CHECK_FALLBACK_SELECT);
+        return parseLightMetaRow(rows[0], LIGHT_CHECK_FALLBACK_SELECT);
+      } catch {
+        return {
+          exists: true,
+          rev: null,
+          hash: null,
+          updatedAt: null,
+          savedAt: null,
+          mutationId: null,
+          deviceId: null,
+          selectUsed: 'fallback_full',
+          fallbackFull: true,
+        };
+      }
+    }
+    throw err;
+  }
+}
+
+export async function checkAndPullIfChanged(params: {
+  session: AuthSession;
+  onSessionUpdate: (s: AuthSession) => void;
+  baseline: { rev?: number | null; hash?: string | null; savedAt?: string | null } | null;
+  fetchLightMeta?: typeof fetchSupabaseLightMeta;
+  fetchFullRow?: typeof fetchSupabaseSyncRow;
+}): Promise<
+  | { action: 'unchanged'; meta: RemoteLightMeta; row: null }
+  | { action: 'not_found'; meta: RemoteLightMeta; row: null }
+  | { action: 'pulled'; meta: RemoteLightMeta; row: SupabaseSyncRow | null }
+> {
+  const lightFn = params.fetchLightMeta ?? fetchSupabaseLightMeta;
+  const fullFn = params.fetchFullRow ?? fetchSupabaseSyncRow;
+  const meta = await lightFn(params.session, params.onSessionUpdate);
+  if (!meta.exists) {
+    return { action: 'not_found', meta, row: null };
+  }
+  if (!hasRemoteChanged(meta, params.baseline)) {
+    return { action: 'unchanged', meta, row: null };
+  }
+  const row = await fullFn(params.session, params.onSessionUpdate);
+  return { action: 'pulled', meta, row };
+}
+
+export function createPushDebouncer<T>(
+  executePush: (latest: T) => Promise<void>,
+  delayMs: number = SYNC_PUSH_DEBOUNCE_MS
+) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let inFlight = false;
+  let hasQueued = false;
+  let queuedValue: T | undefined;
+  let latestValue: T | undefined;
+  let hasLatest = false;
+
+  const runLoop = async () => {
+    if (inFlight || !hasLatest) return;
+    inFlight = true;
+    const payload = latestValue as T;
+    hasLatest = false;
+    hasQueued = false;
+    try {
+      await executePush(payload);
+    } finally {
+      inFlight = false;
+      if (hasQueued) {
+        hasLatest = true;
+        latestValue = queuedValue;
+        queuedValue = undefined;
+        hasQueued = false;
+        timer = setTimeout(() => {
+          timer = null;
+          void runLoop();
+        }, delayMs);
+      }
+    }
+  };
+
+  return {
+    schedule(value: T) {
+      if (inFlight) {
+        queuedValue = value;
+        hasQueued = true;
+        return;
+      }
+      latestValue = value;
+      hasLatest = true;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        void runLoop();
+      }, delayMs);
+    },
+    cancel() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      hasQueued = false;
+      queuedValue = undefined;
+      hasLatest = false;
+      latestValue = undefined;
+    },
+    isInFlight() {
+      return inFlight;
+    },
+  };
 }
 
 export async function fetchSupabaseSyncRow(
@@ -2798,7 +3118,13 @@ export interface RealtimePresenceDevice {
 
 export interface SupabaseRealtimeCallbacks {
   onStatus: (status: 'connected' | 'connecting' | 'disconnected' | 'unavailable') => void;
-  onRemoteChange: (payload: { source: 'postgres_changes' | 'broadcast'; rev?: number; deviceId?: string; mutationId?: string }) => void;
+  onRemoteChange: (payload: {
+    source: 'postgres_changes' | 'broadcast';
+    rev?: number;
+    hash?: string;
+    deviceId?: string;
+    mutationId?: string;
+  }) => void;
   onPresenceChange: (devices: RealtimePresenceDevice[]) => void;
 }
 
@@ -2959,7 +3285,14 @@ export class SupabaseRealtimeClient {
           return;
         }
         if (msg.event === 'postgres_changes') {
-          this.callbacks.onRemoteChange({ source: 'postgres_changes' });
+          const pgMeta = extractPostgresChangesMeta(msg.payload);
+          this.callbacks.onRemoteChange({
+            source: 'postgres_changes',
+            rev: pgMeta.rev,
+            hash: pgMeta.hash,
+            deviceId: pgMeta.deviceId,
+            mutationId: pgMeta.mutationId,
+          });
           return;
         }
         if (msg.event === 'broadcast' && msg.payload) {
@@ -2967,10 +3300,12 @@ export class SupabaseRealtimeClient {
           if (msg.payload.event === 'sync_updated' && inner) {
             const devId = typeof inner.deviceId === 'string' ? inner.deviceId : undefined;
             const mutId = typeof inner.mutationId === 'string' ? inner.mutationId : undefined;
+            const hash = typeof inner.hash === 'string' && inner.hash ? inner.hash : undefined;
             if (devId === this.deviceId || (mutId && isLocalMutationId(mutId))) return;
             this.callbacks.onRemoteChange({
               source: 'broadcast',
               rev: typeof inner.rev === 'number' ? inner.rev : undefined,
+              hash,
               deviceId: devId,
               mutationId: mutId,
             });
@@ -3033,7 +3368,7 @@ export class SupabaseRealtimeClient {
     };
   }
 
-  public broadcastSyncUpdated(meta: { rev: number; mutationId: string }): void {
+  public broadcastSyncUpdated(meta: { rev: number; mutationId: string; hash?: string }): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.joinedBcTopic) return;
     this.send({
       topic: this.joinedBcTopic,
@@ -3046,6 +3381,7 @@ export class SupabaseRealtimeClient {
           deviceName: this.deviceName,
           rev: meta.rev,
           mutationId: meta.mutationId,
+          ...(meta.hash ? { hash: meta.hash } : {}),
           sentAt: new Date().toISOString(),
         },
       },
